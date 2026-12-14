@@ -279,6 +279,6 @@ taskkill //f //pid <进程ID>
 | v3.9 | `b6188e1` | 多账号账号编辑对话框新增“完成时间”编辑（`estimated_end`，HH:MM，留空=未设置，“当前时间”/“清空”按钮，`parse_end_time()` 校验归一化）；GUI 修改账号后预约监控重算下次执行时间（`_schedule_dirty`） |
 | v3.10 | `17d71ca` | 适配 S11 游戏模式选择界面：步骤 6 烽火地带坐标改为 (530, 814)（GUI 默认值与 `data/accounts.yaml` 同步） |
 | v3.13 | `a9f8626` | 适配 S12 游戏模式选择界面：步骤 6 烽火地带坐标改为 (511, 835)（GUI 默认值与 `data/accounts.yaml` 同步） |
-| v3.14 | （本次文档提交） | 按当前源码全量校对文档：重写 AGENTS.md、README/readme.en、补货与打包设计，新增 `docs/architecture.md`，归档补货实施计划，更新根目录 `补货流程`；无运行时行为变更 |
+| v3.14 | `baecc8a` | 按当前源码全量校对文档：重写 AGENTS.md、README/readme.en、补货与打包设计，新增 `docs/architecture.md`，归档补货实施计划，更新根目录 `补货流程`；无运行时行为变更；`README` 索引路径由 `readme.md` 统一为 `README.md` |
 
 > 注：v3.13 的提交哈希在 `23c0fde`（“补记 v3.13 提交号”）中补记；本表的 `v3.13` 指功能提交 `a9f8626`。v3.14 仅文档整理，不创建 Git tag。
