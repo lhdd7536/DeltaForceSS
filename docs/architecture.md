@@ -1,0 +1,418 @@
+# 当前实现架构与设计
+
+> **校对基线**：2026-12-14，基于 `main` 分支提交 `1510968` 及其后的工作树源码。
+> 本文描述**当前实际行为**，不是目标方案；若与源码不一致，以源码为准，并请同步修订本文与 [AGENTS.md](../AGENTS.md)。
+> 相关文档：[README](../README.md)（使用说明）、[打包设计](superpowers/specs/2026-06-19-pyinstaller-packaging-design.md)、[补货设计](superpowers/specs/2026-07-13-replenishment-design.md)、[历史补货实施计划](superpowers/plans/2026-07-13-replenishment-plan.md)。
+
+## 1. 总览
+
+Delta Force 自动制造程序，Windows only。默认以 tkinter GUI 启动，业务逻辑通过截图 → OCR → 模拟鼠标/键盘完成。
+
+| 模式 | 入口 | 说明 |
+|------|------|------|
+| 单账号制造 | GUI“单账号”标签页 或 `python main.py`（仅调试） | 循环检测四个制造部门，收集已完成物品并继续制造 |
+| 多账号批量制造 | GUI“多账号”标签页 `AccountPanel` | 通过 WeGame 切换账号，逐账号“登录 → 一轮制造 → 退出”，支持预约调度与重试 |
+| 每日自动补货 | 多账号页“手动补货”或 2:00 看门狗 | 逐账号登录并检查钛合金、高级燃料库存，补货后整理仓库 |
+
+### 目录与模块
+
+```text
+core/                     业务核心（不依赖 tkinter）
+  automator.py            单账号制造主循环、仪表盘、列表、制造、购买材料
+  config_store.py         config/user_config 加载、全局状态、坐标缩放、写回队列
+  vision.py               截图、二值化、列表单元格切分、调试图片
+  ocr.py                  OCR 识别、模糊匹配、计时器解析
+  wegame_switcher.py      WeGame 窗口查找/激活、点击、导航步骤、退出
+  replenishment.py        补货导航、库存 OCR、购买、整理仓库
+  utils.py                路径、抖动、YAML 读写、Tesseract 定位、点击原语
+gui/
+  app.py                  GUI 启动入口
+  main_window.py          主窗口、单账号页、全局热键、日志重定向
+  account_panel.py        多账号页：账号/WeGame 配置、调度、补货、重试
+main.py                   单账号命令入口（从 core.automator 重导出 main）+ 调试函数
+packaging/runtime_hook.py PyInstaller 运行时钩子（Tcl/Tk 路径）
+config.yaml               物品表、制造/补货坐标、OCR 配置
+user_config.yaml          制造队列、调试/热键/Tesseract/自动补货/自动执行时段
+data/accounts.yaml        账号列表与 WeGame 配置
+tests/                    pytest（逻辑测试；部分用例导入完整 GUI 依赖）
+scripts/                  本地遗留 OCR 实验脚本（已 .gitignore，未纳入版本控制）
+docs/                     架构、设计与归档文档
+```
+
+关键分层：`config_store` 是单账号的模块级状态；`automator` 通过 `from core import config_store as cs` 读取；`vision`/`ocr` 也读取 `cs.debug_mode`、`cs.config` 等。多账号调度运行在 `AccountPanel` 中，通过 `import main as auto_module; auto_module.main(..., single_cycle=True)` 复用单账号的一轮制造。
+
+## 2. 单账号制造
+
+### 2.1 主循环 `core.automator.main(stop_event=None, status_callback=None, single_cycle=False)`
+
+1. 入口先把 `cs._global_stop_event = stop_event`；`win32gui.FindWindow('UnrealWindow', '三角洲行动  ')` **只在进入循环前执行一次**，循环内不重新查找/校验。
+2. 循环条件 `stop_event is None or not stop_event.is_set()`。每轮：
+   - `high_beep()` → 可中断休眠 1s → `ShowWindow(hwnd, SW_RESTORE)` → 可中断休眠 6s；
+   - `set_screen_resolution()` 校验分辨率并计算 `scale_factor` → 将 `config['departments_coords']` 递归缩放写入 `cs.departments_coords`；
+   - `update_wait_list()` → `dash_page()` → 再次 `update_wait_list()`；
+   - 若有 `status_callback`，回调 `status_callback(remain_times, cs.wait_list)`；
+   - `single_cycle=True`：打印并返回；否则再可中断休眠 3s；
+   - `remain_time = (min(remain_times) if remain_times else 0) + 30`，打印倒计时，`low_beep()`，可中断休眠 `remain_time`。
+3. 停止：`_interruptible_sleep(seconds)` 先 `calc_jitter(seconds)`；若 `cs._global_stop_event is not None`，返回 `event.wait(timeout=actual)`（被 set 时立即返回 `True`，否则等满后返回 `False`）；否则 `time.sleep(actual)` 返回 `False`。`main`、`dash_page`、`list_page_operation` 的循环/等待点检查返回值；`craft`、`buy_material`、`initalize_preparation`、`scroll_down_x4` **忽略**返回值，因此这些步骤中按停止不会立刻中断，要回到检查点才退出。
+4. `status_callback` 的调用时机：
+   - 正常一轮 `dash_page()` 后调用，参数为 `dash_page()` 返回的剩余时间列表和当前 `wait_list`；
+   - `single_cycle=False` 且通用异常、`stop_event` 非空时，也会回调 `([0, 0, 0, 0], {k: None ...})` 后返回；
+   - `IncorrectPageError` 不回调；`single_cycle=True` 的所有异常路径也不回调。
+5. 异常处理：
+   - `IncorrectPageError`：`low_beep()`、打印；`single_cycle` 直接返回；否则可中断休眠 30s 后重试（检测到停止则返回）。
+   - 其他 `Exception`：`low_beep()`、打印；`single_cycle` 直接返回；`stop_event is not None` 时按上条回调后返回；CLI（`stop_event is None`）`input('程序异常, 按 *回车* 键退出')` 后返回。
+
+### 2.2 页面检测 `is_main_page()`
+
+- 进入即 `os.makedirs(cs.OUTPUT_DIR, exist_ok=True)`（与 debug 开关无关）。
+- 最多 2 次对 `tech_dep_region`（当前 `[194, 245, 90, 35]`）截图并 OCR：`--psm 7 -l chi_sim`，判断文本是否包含“技术中心”。两次之间无等待。
+- 两次都失败：无论 `debug_mode` 是否开启，都保存全屏 BGR 图 `*_main_page_fail_full.png` 与区域彩色图 `*_main_page_fail_region_{x},{y},{w},{h}.png` 到 `log/`（`cs.OUTPUT_DIR`），返回 `False`；`dash_page()` 随即抛出 `IncorrectPageError`。debug 开启时 `screenshot()` 还会额外落盘其 4 张调试图。
+
+### 2.3 仪表盘 `dash_page()`
+
+1. `cs.debug_mode` 为真时先 `setup_output_directory(cs.OUTPUT_DIR)`：**清空并重建整个 `log/`**。
+2. `is_main_page()` 失败 → `raise IncorrectPageError()`。
+3. 全屏 `screenshot('gray', 'department_status')`；`get_remain_times()` 按 `departments_coords['dash_page']` 的 YAML 顺序（tech、work、medical、armor）逐部门调用 `department_status()`。状态含义：
+   - `-1`：已完成可领取；
+   - `-2`：空闲中；
+   - `> 0`：进行中的剩余秒数。
+   - 边界 `0`（如 OCR 解析为 `0:00:00`）：不属于 -1/-2，不计入 `valid_timer_count`（要求 `> 0`），最终汇总时按“占用中”打印并追加 `0`。
+4. 首轮处理每个部门：
+   - `-1`：**无论该部门队列是否为空**，点击 `free` → 等 3s → 发 `space` → 等 3s，然后视作 `-2`；若 `cs.wait_list[dep]` 非空，再点击 `free` → 等 3s → `list_page(dep)`，仅当返回 `True` 才加入 `processing_department`。
+   - `-2` 且 `cs.wait_list[dep]` 非空：点击 `free` → 等 3s → `list_page(dep)`，返回 `True` 才加入 `processing_department`。
+   - 任一等待点检测到停止则 `return []`。
+5. 重试最多 3 轮：每轮先可中断休眠 5s，再重新截图并识别全部部门。`valid_timer_count = 各部门状态 > 0 的数量`；为 0 则 `continue`（跳过整轮，即使有部门显示已完成）。只处理不在 `processing_department` 的部门：
+   - `-1` 且 `wait_list[dep]` 非空：`free` → 3s → `space` → 3s → `free` → 3s → `list_page(dep)` → 0.5s，然后**无条件**加入 `processing_department` 并置 `has_new_work=True`（忽略 `list_page` 的返回值）。
+   - `-2` 且 `wait_list[dep]` 非空：`free` → 3s → `list_page(dep)`，仅返回 `True` 时加入集合并置 `has_new_work=True`。
+   - 整轮无新增工作则 `break`；否则继续下一轮（最多 3 轮）。
+6. 最终再次截图识别，构造返回值 `remain_times` 并打印：
+   - `-1`：追加 `0`；
+   - `-2`：仅当 `wait_list[dep]` 非空时追加 `0`；队列为空时**不追加**；
+   - `> 0`：追加秒数。
+   因此返回列表**不保证 4 项**，顺序依赖 YAML 中 `dash_page` 的键顺序；提前停止时返回 `[]`。
+
+### 2.4 列表导航 `list_page(department)` / `list_page_operation(department, category, target)`
+
+- `wait_list[dep]` 的结构是 `[category, target_name]`；`list_page` 解包后调用 `list_page_operation`。每个部门只取 `user_config.yaml` 队列首项。
+- `reference = config['departments'][department][category]`，`factor = config['OCR_factors'][department]`；每轮最多 100 次。
+- 每轮先 `match_list_items()` 对列表区域做灰度截图、Canny、Hough 水平线检测和单元格切分。
+- 顶部判定：取 `cells[0]` 的 OCR 文本 `current_top_item`，与上一次顶部 `last_top_item` 做 `fuzz.ratio`；`score >= factor` 且 `last_top_item` 不含“侧置”时，判定列表到底/目标未找到 → 发 `esc`，返回 `False`。该判定从第 2 轮才开始，且“侧置”豁免只检查**上一次**顶部。
+- 对每个单元格 OCR 后调用 `best_match_item(text, reference)`（`fuzz.ratio` 取唯一最高分）；仅当 `match == target and score >= factor` 时，调用 `craft((x, y_offset + y), department)` 并直接返回其结果。
+- 本轮无命中则 `scroll_down_x4(black_spot)`：移动后滚轮 4 次 `-120`（每次固定 sleep 0.1s），再可中断休眠 1s（返回值忽略）。
+- 100 轮耗尽：发 `esc`，可中断休眠 0.3s，返回 `False`；循环头检测到停止时发 `esc` 返回 `False`。`match_list_items()` 的异常向上冒泡到 `main` 的通用异常处理。
+
+### 2.5 制造与材料 `craft()` / `initalize_preparation()` / `buy_material()` / `find_buy_state()`
+
+`craft(coordination, department=None)`：
+
+1. 点击物品 → 可中断休眠 1s → `initalize_preparation()`；
+2. 材料齐全：点击 `build_position` → 等 3s → 若 `department` 为真则 `write_user_config(department)` 消耗队列首项 → 发 `esc` → 等 1s → 返回 `True`；
+3. 材料不齐：发 `esc` → 等 1s → 返回 `False`，不消耗队列。
+4. 代码**不校验建造按钮点击结果**；`write_user_config` 仅表示“已尝试建造”。不传 `department` 时即使建造成功也不消耗队列。
+
+`find_buy_state()`：全屏 `screenshot('binary', 'buyState')`；遍历 `buy_points` 两项，各裁 `buy_size`（`[36,36]`）区域，`白像素数 / 区域像素数 >= 0.05` 时返回该索引（`0` 或 `1`；对应“三材料/四材料”缺料按钮的位置），都不满足返回 `-1`。
+
+`buy_material()`：对 `price_point/price_size` 区域循环最多 11 次 `screenshot('combined_binary', ...)` + `OCR_price`：
+
+- `price is not None` 且不是最后一轮（`i < 10`）：点击 `price_position`，等 3s，继续 OCR；
+- 最后一轮（`i == 10`）仍识别到价格：发 `esc`，等 1s，返回 `-1`（判定缺货/买不到）；
+- 某轮 `price is None`：立即返回 `None`。
+
+当前实现中 `buy_material()` 实际只可能返回 `-1` 或 `None`（`OCR_price` 自身可返回 `0`，但循环在 `i == 10` 时直接返回 `-1`）；docstring 中“返回 int 价格”的说明不成立。
+
+`initalize_preparation()`：
+
+1. `find_buy_state() == -1` → 直接返回 `True`；
+2. 否则点击 `buy_positions[buy_state]`（注意：检测用 `buy_points`，点击用 `buy_positions`）→ 等 3s → `price = buy_material()`；
+3. `price == -1`：仅打印“购买失败/可能缺货”（`esc` 已由 `buy_material` 发出）；
+4. `price == 0`：打印“缺少无法购买的物品，例如高级燃料，钛合金”并发 `esc`——该分支当前**不可达**；
+5. `price is None`：不打印、不发 `esc`；
+6. 重新 `find_buy_state()`，返回 `buy_state == -1`。
+
+因此“高级燃料、钛合金等无法购买的材料”能否最终被 `craft()` 判为材料不足，取决于 `buy_material()` 返回 `None` 后重新 `find_buy_state()` 时界面上的缺料按钮是否仍被识别到；代码本身没有额外的购买成功校验。
+
+### 2.6 部门状态与 OCR / 图像
+
+- `department_status(dash_img, dep_coords, dep_name='')`：
+  1. 裁 `free/free_size` → 调 `OCR_is_free()`（内部用 `-l chi_sim` OCR 后与“空闲中”做 `fuzz.ratio`，`> 60` 则 `is_free=True`）→ **无论结果如何**，再用 `-l chi_sim` 对同一区域 OCR 一次并打印 `[DEBUG department_status]` 行（第二次仅用于观察，不受 `debug_mode` 控制）→ `is_free` 为真返回 `-2`，否则继续。
+  2. 裁 `timmer/timmer_size`，`OCR_remain_time()` 用 `--psm 7` + 白名单 `0123456789:`；原始输出严格为空串 → `None`；仅空白则 strip 后为 `''`。两者经 `time_to_seconds()` 都无法解析，最终均为 `-1`。
+  3. `time_to_seconds()` 按 `:` 拆成**恰好 3 段**转整数秒；任何解析失败（如 `MM:SS`、噪声 `7`、字母）→ `None` → `department_status` 返回 `-1`。不校验时/分/秒范围。
+  4. 可解析时返回秒数。
+- `OCR_item_name()` 使用 `config['OCR_configs'][dep]`；把“番”替换为“盔”；debug 时打印替换后、strip 前的文本。`best_match_item()` 只 `strip()` 输入，遍历 reference 取 `fuzz.ratio` 最高分（严格 `>`，并列取先出现者），无命中返回 `(None, 0)`。
+- `OCR_price()`：`--oem 3 --psm 6` + 白名单 `0123456789,`；删掉所有非数字字符；为空返回 `None`；否则 `int(price)`（可为 0）；打印识别结果。
+
+**截图 `core.vision.screenshot(type='binary', hint='placeholder', region=None)`**：
+
+- 区域给定时 `ImageGrab.grab(bbox=(x, y, x+w, y+h))`，否则全屏；RGB→BGR 得 `original_img`；再转灰度并求 Otsu 阈值；`final_thresh = max(otsu_thresh, 50)`，全屏（无 region）再减 10；以该阈值做 `THRESH_BINARY` 得 `binary`。
+- `type='binary'` 返回 `binary`；`'original'` 返回 BGR 图；`'gray'` 返回灰度；`'combined_binary'` 额外对红色通道以固定阈值 128 二值化后与 `binary` 异或（用于价格页）；其他类型抛 `ValueError`。
+- `debug_mode` 为真时，**任何 type** 的调用都会保存 `{时间戳}_{hint}_original/_gray/_binary/_combinedBinary.png` 四张图；其中保存的 `combinedBinary` 用红色通道 **Otsu** 阈值后异或，与 `combined_binary` 返回值（固定 128）不同，仅用于观察。
+- `cropImage()` 在 debug 下保存 `{时间戳}_cropped_{x},{y},{w},{h}.png`；`match_list_items()` debug 下保存 `list_lines`（把边缘图转 RGB 后画绿线保存）。
+- `match_list_items()`：`list_point/list_size` 区域灰度截图 → `Canny(10, 40)` → `HoughLinesP(..., threshold=100, minLineLength=list_size[0]*0.8, maxLineGap=50)` → 收集水平线 (`abs(y2-y1) < 5`) → `cut_by_lines()` 按线切分，`minArea = int(item_size[0]*item_size[1]*0.8)`（实际比较 `cell.size` 像素总数并严格 `>`，非黑像素数；`cut_by_lines` 会原地向传入列表 append 图像高度并排序），返回 `[(cell_img, center_y)]`。边界：`lines is None` 抛异常（debug 下会在 `debug_visualize_lines` 先抛 `TypeError`）；若 `lines` 非空但无水平线，`horizontal_lines` 为空列表，`cut_by_lines` 补入图像高度后**按当前区域尺寸会把整图当作一个 cell 返回**（348×816 远大于 24,729 的 `minArea`）；`if horizontal_lines is None` 为死代码。
+
+## 3. 多账号模式（`gui/account_panel.py` + `core/wegame_switcher.py`）
+
+### 3.1 流程总览
+
+`AccountPanel` 按 `data/accounts.yaml` 中 `enabled` 为真的账号顺序执行。一个“制造轮”`_run_one_cycle()`：
+
+```
+逐账号:
+  激活 WeGame → 等 3s
+  步骤 1-9 登录并导航
+  步骤 10 main(stop_event, status_callback, single_cycle=True)  // 启动即走
+  由 remain_times 计算 estimated_end 并写回 accounts.yaml
+  步骤 11 退出游戏 → 退出 WeGame → 等 3s
+所有账号结束后:
+  根据 estimated_end 判断是否失败 → 预约模式下决定重试
+  退出 WeGame
+```
+
+`_start_scheduler()`（“启动全部”）会：校验没有正在执行的轮次、没有单账号 worker、`accounts` 非空 → `_save_wg_config()`（失败不阻断）→ 若在预约监控则 `loop_var.set(False)` → 启动 `scheduler_thread` 执行 `_run_one_cycle` → 无条件新建并启动一个 `_replenish_watchdog` 线程。
+
+### 3.2 登录导航 `_login_and_navigate(account, wg_cfg, skip_step9=False)`
+
+| 步骤 | 实际行为 |
+|------|----------|
+| 1 | 取 `switch_account_btn_pos`；**仅当值为真**才点击账号管理，等 1s |
+| 2 | `scroll_before_click > 0`：`scroll_then_click(click_pos, N)`（缩放→±3 随机→移动→0.3s→N 次 `scroll(-120)` 间隔 0.15s→0.3s→同位置再 ±2 随机→点击→0.5s）；否则 `click_account`（缩放点击 + 0.5s） |
+| 3 | `click_login(login_btn_pos)`：缩放点击 + `jitter_sleep(2)` |
+| 4 | `_wait_check(wait_before_app)`（可被 `_user_stop` 中断，返回 True 则 `_login_and_navigate` 返回 False）→ 读取当前前台窗口所属进程名；若进程名小写包含 `gameinput` → 执行 `taskkill /f /im GameInputSvc.exe` + 等 1s → 等 0.5s → `click_game_app(game_app_pos)`（点击 + 1s） |
+| 5 | `click_launch_btn(launch_btn_pos)`（点击 + 2s） |
+| 6 | 在 `wait_game_launch` 秒内轮询 `find_window(GAME_CLASS, GAME_TITLE)`（精确类名 `UnrealWindow`、标题 `三角洲行动  ` 末尾两个空格；超时会有可见窗口标题子串匹配的降级）；窗口出现后**仍等满 `wait_game_launch` 总时长**（`_wait_check(remaining)`）；随后 `bring_to_foreground(hwnd)` → 等 1s → **连续两次** `click_game_mode(mode_btn_pos)`（每次 +1s） |
+| 7 | `_wait_check(wait_before_space)` → `press_space_x3()`（3 次 `space`，每次 0.5s） |
+| 8 | `press_tab()`（+0.5s）→ 等 1s |
+| 9 | `skip_step9=False`：`click_dash_entry(dash_entry_pos)`（点击 + 3s）；`skip_step9=True`（补货）：只打印跳过 |
+
+登录前 WeGame 激活：`activate_wegame(wegame_path)` 先最多 6 次（每次间隔约 1s）通过 `psutil` 找 `wegame.exe` 进程的可见窗口，优先标题含 `wegame` 的窗口；找到则 `bring_to_foreground`（成败都继续）+ 等 0.5s 后返回句柄。找不到窗口 → `exit_wegame()`（强杀 wegame.exe + 1s）→ 等 7s → 路径为空/不存在则 `_find_wegame_path()`（运行中进程 exe → Program Files 常见路径 → `C:\wegame` → D–H 盘 `\Tencent\wegame\wegame.exe`）→ `os.startfile` → 最多 12 次（每次约 2s）查窗口，找到后等 3s → 置前 → 等 2s → 返回。约 24s 内未出现窗口则返回 `None`；调用方记为失败（见 3.5）。
+
+`bring_to_foreground(hwnd)`：`ShowWindow(SW_RESTORE)` + `SwitchToThisWindow`；等 1s 后检查前台 hwnd 或前台进程 PID 是否为目标；失败时**不判断当前前台进程是谁**，一律 `taskkill /f /im GameInputSvc.exe` 后重试一次（1s + 置前 + 1s），返回最终是否成功。与步骤 4 的“仅当前台是 gameinput 才杀”不同。
+
+### 3.3 步骤 10：一轮制造与完成时间
+
+- 调用前 `self.stop_event.clear()`；`latest_remain_times = [0, 0, 0, 0]`。
+- `_capture_callback(remain_times, wait_list)`：保存到闭包变量并 `main_window.status_queue.put((remain_times, wait_list))`。`MainWindow._poll_loop` 只消费 `None` 哨兵，元组会被取出丢弃；完成时间计算不依赖队列，而依赖闭包变量。
+- 调用 `auto_module.main(stop_event=self.stop_event, status_callback=_capture_callback, single_cycle=True)`；`main` 内部异常自己吞掉，调用处的 `except` 只打印。
+- 计算：`valid_times = [t for t in latest_remain_times[1:] if t > 0]`，`min_remain = min(valid_times)` 或 0。`> 0` → `estimated_end = (datetime.now() + timedelta(seconds=min_remain)).strftime('%H:%M')`；否则 `'—'`。每个账号处理完即 `_save_accounts()` 并刷新账号列表。
+- **固定排除下标 0（按设计是 tech）**；若 `dash_page()` 返回列表因空队列部门被省略而缩短，下标会与部门错位（已知限制，见第 9 节）。
+- 回调未发生（如 `IncorrectPageError`/异常）时 `latest_remain_times` 保持 `[0,0,0,0]` → 写 `'—'`；回调发生但 `dash_page()` 返回缩短列表或 `[]`（如空队列部门被省略、提前停止）时，`[1:]` 可能为空（→ `'—'`）或错位取到其他部门的秒数（→ 写错时间）。这两种情况都**不会**置 `_cycle_has_failure`。
+
+### 3.4 步骤 11：退出
+
+- `_exit_game(exit_method)`：记录窗口是否存在 → `wegame_switcher.exit_game(exit_method)` → 最多轮询 30s（每轮 `jitter_sleep(1)`、`elapsed += 1`；`_user_stop` 时提前返回）等待 `is_window_exist()` 为假；超时调用 `exit_game('taskkill')` 再查一次。
+- `wegame_switcher.exit_game(method='alt_f4')`：窗口不存在直接返回；`alt_f4`（恢复窗口 + 0.5s + `keyboard.send('alt+f4')` + 2s）；`wm_close`（`PostMessage(WM_CLOSE)` + 2s）；`taskkill`（按窗口 PID `taskkill /f /pid`，否则按标题过滤 + 2s）；未知 method 静默无操作。**底层函数默认 `alt_f4`，应用层调用方默认 `taskkill`**（`wg_cfg.get('exit_method', 'taskkill')`）；`data/accounts.yaml` 自带值为 `taskkill`。
+- 随后 `wegame_switcher.exit_wegame()` 强杀 `wegame.exe` + 等 1s；再 `_wait_check(3)`，进入下一账号。
+
+### 3.5 失败判定与自动重试
+
+`_cycle_has_failure` 为真的来源：
+
+1. `activate_wegame()` 返回假（该账号跳过，继续下一个）；
+2. `_login_and_navigate()` 返回假（该账号跳过）；
+3. 整个 `_run_one_cycle` 的外层异常；
+4. 所有账号处理完后，若至少有两个账号的 `estimated_end` 是有效 `HH:MM`（非空、非 `'—'`、可解析），计算分钟差；若 `max - min > 720` 则 `diff = 1440 - diff`；若 `diff > 480`（8 小时）则判定失败并打印。
+
+注意：`main(single_cycle=True)` 内的 `IncorrectPageError`/其他异常不会传播到外层，也不会置失败标志；仅当至少两个账号有有效完成时间时才会做差值判断。
+
+`_run_one_cycle` 的 `finally`：
+
+- 失败且 `_is_monitoring`、`loop_var.get()`、`not _user_stop`：`_retry_count += 1`；`<= 3` 时打印并在 finally 内启动新的 `_start_one_cycle()` 线程后 `return`（**本轮不执行 `_replenish_after_cycle`**，留给重试轮的 finally）；超过 3 次只打印“停止重试”，不清零。只有进入 `else` 分支（无失败，或未处于预约重试条件：非监控、未勾选循环执行、已停止）才把 `_retry_count` 清零。
+- 补货标记：`if self._replenish_after_cycle:` 清标志，并在**当前线程内直接** `_run_replenish_cycle()`（其 finally 会调用 `_on_scheduler_stopped`）；否则 `after(0, _on_scheduler_stopped)`。
+- 重试只发生在预约模式（`_is_monitoring` 且 `loop_var` 为真）；“启动全部”手动一轮不重试。
+
+### 3.6 预约调度（“循环执行”）
+
+- `loop_var` 为 GUI 内存状态，不持久化。`_on_loop_toggle()`：
+  - 勾选时若 `_is_running`（`scheduler_thread` 存活，正在执行一轮制造/补货）→ 只打印“预约将在本轮完成后生效”并返回，**不会启动监控**，之后也不会自动补启；需要等本轮结束后取消再重新勾选。
+  - 若已在监控则返回；否则 `_start_schedule_monitor()`：`_user_stop=False`、`stop_event.clear()`、`_schedule_dirty=False`，起 `_schedule_thread`，并在没有存活 watchdog 时起 watchdog。
+  - 取消勾选 → `_stop_schedule_monitor()`：仅打印并置 `_schedule_thread=None`；不置 `_user_stop`，**不影响已启动的 watchdog**。
+- `_schedule_monitor_thread()` 循环（`while loop_var and not _user_stop`）：
+  1. `_load_accounts()` 重读 `data/accounts.yaml`（会丢弃尚未保存的 WeGame 界面修改）；取启用账号；为空则打印并 `break`。
+  2. `_calc_next_cycle_time(accounts)`：`_get_next_run_time()` 取每个启用账号的 `estimated_end`（跳过空/`'—'`/无法解析），取“今天该 HH:MM”中的最晚值，`+1 分钟`；若 `<= now` 则 `+1 天`；全部无效返回 `None`，此时降级为 `time.time() + int(wegame_cfg.get('loop_interval', 28800))`。
+  3. 设置 `next_cycle_time`（供 `_poll_next_cycle()` 每 1s 刷新“下次执行: HH:MM:SS”）。`remaining > 1` 时每约 0.5s 检查 `_user_stop`、`loop_var`、`_schedule_dirty`；若 dirty 被置位（GUI 保存账号/完成时间/启停等）则清标志并 `continue` 重算。`_schedule_dirty` 只在**等待期间**被消费；监控线程正在等本轮结束时不会被重算。
+  4. 到点后：`now_hour = datetime.now().hour`；若 `now_hour <= self._auto_run_hour` 自动执行；否则通过 `after(0, ...)` 在主线程弹 `messagebox.askyesno`（先把主窗口置前）；选“否”则 `break` 退出监控（`loop_var` 仍保持勾选）。`_auto_run_hour` 来自 `user_config.auto_run_until_hour`，缺失时默认 10；仓库值为 11。
+  5. `_start_one_cycle()` → 等待 `while _is_running`（每 1s；`_user_stop`/取消勾选则返回）→ 循环。
+  6. `finally`：`next_cycle_time=None`、状态“预约已停止”、`_schedule_thread=None`。
+- 交互注意：
+  - `_start_scheduler()`（点“启动全部”）会取消正在等待的预约监控（`loop_var.set(False)`）并立即跑一轮；若监控线程尚在收尾，未等待其 join。
+  - `_stop_scheduler()`（“停止”按钮或 F8 停止多账号）只置 `_user_stop=True` 和 `stop_event`，不清 `loop_var`。预约等待期间 `_set_ui_running` 未调用，**“停止”按钮处于禁用状态**。
+  - `MainWindow._is_multi_running` 只判断 `account_panel._is_running`（正在执行的一轮），所以**仅预约等待时**：F8 不会停止预约，而会启动单账号；`_start_automation` 也只拒绝正在执行的多账号轮次。
+
+### 3.7 账号编辑与完成时间
+
+- 账号列表 Treeview：`# / 名称 / 坐标 / 滚轮 / 启用 / 完成时间`；双击或“编辑”打开 `_AccountDialog`。
+- 对话框字段：名称、点击坐标 X/Y + “获取鼠标位置”（3 秒倒计时后取 `pyautogui.position()` 物理坐标）、向下滚轮次数（Spinbox 0–10，仅提示；`_ok` 只做 int 转换不校验范围）、完成时间 Entry + “当前时间”/“清空”、确定/取消。**没有启用字段**：新增固定 `enabled: True`；编辑保留原 `enabled`。
+- `parse_end_time(raw)`：去空白、全角冒号→半角；`''`/`'—'`/`'-'`/`'--'` → `('', None)`；`HH:MM`（允许 1–2 位时/分，自动补零，00:00–23:59）→ `('HH:MM', None)`；否则返回错误信息。编辑时 `'—'` 会显示为空；不改内容直接确定会写回 `''`，即丢失“无需制造”占位（调度效果同样视为无有效时间）。
+- 所有增删改移/启停操作都会调用 `_save_accounts()`：把内存中的 `accounts` 与 `wegame` 两段整体写回 `data/accounts.yaml`，并置 `_schedule_dirty=True`。`_save_wg_config()` 保存 6 个坐标、3 个等待时长、`loop_interval`、`wegame_path`；**不写 `exit_method`**（保留内存中从 yaml 读到的原值；GUI 无该控件）。
+- GUI“保存配置”/“启动全部”使用内存中的 `self.accounts`；若运行期间在外部手改了 `accounts.yaml`，之后保存/启动会覆盖外部修改。`_schedule_monitor_thread` 每轮开头又会重读文件；未保存的界面修改可能被丢弃。
+- 完成时间可手动填写，用于当前排程；**每轮实际运行后会被自动重算覆盖**（见 3.3）。调度与失败判定都会跳过 `'—'`、空值和非法值。
+
+## 4. 自动补货
+
+### 4.1 触发与线程
+
+- `_start_scheduler()` 每次都会新建并启动一个 `_replenish_watchdog` 守护线程；`_start_schedule_monitor()` 仅在当前没有存活 watchdog 时启动一个。只打开 GUI、不点“启动全部”/不勾“循环执行”时**没有**看门狗。
+- 看门狗循环（`while not _user_stop`）：取当前时间，构造下一个本地 `02:00`（若当前时间已过今天 02:00 则 +1 天）；`_wait_check((next_2am - now).total_seconds())` 可中断等待（每段约 0.5s，检查 `_user_stop`，**不读 `stop_event`**）；醒来后重新从 `user_config.yaml` 读取 `auto_replenish.enabled`，为假则打印跳过并继续下一天。
+- 到点后若 `_is_running`（正在跑一轮制造或补货）：只置 `_replenish_after_cycle=True`；否则立即 `_start_replenish_cycle()`。没有旧设计中的“3 点前/后有预约”判断，也不读取 `next_cycle_time`。
+- 手动“手动补货”按钮 → `_start_replenish_cycle()`：若 `_is_running` 则静默返回；不检查单账号 worker、不检查 `auto_replenish.enabled`、不停止预约监控；重置 `_user_stop/stop_event`，启动 `scheduler_thread` 执行 `_run_replenish_cycle`。
+- `_replenish_after_cycle` 只在 `_run_one_cycle` 的 finally 被消费（见 3.5）。若 2:00 时正在跑的是手动补货轮（同样占用 `scheduler_thread`），该标记会留到**下一次制造轮**结束才执行补货。`_run_replenish_cycle` 的 finally 不消费它。
+
+### 4.2 一轮补货 `_run_replenish_cycle()`
+
+1. `_load_accounts()`；取启用账号；为空打印并返回。
+2. `threshold = int(self._replenish_threshold_var.get())`、`qty = int(self._replenish_qty_var.get())`——取 **GUI 当前变量**，不是 `user_config.yaml` 的已保存值（Spinbox 只有点箭头才触发保存，手输不落盘）。
+3. 从 `config.yaml` 读取原始 `replenish_coords`（不缩放，交给下层各自缩放）。
+4. 逐账号（检查 `_user_stop`）：
+   - `activate_wegame(wg_cfg.get('wegame_path',''))` 失败 → 打印跳过（不置失败标志）；
+   - `_wait_check(3)` → `_login_and_navigate(account, wg_cfg, skip_step9=True)`（步骤 1–8；不点击特勤处）失败 → 跳过；
+   - `try: replenishment.do_replenish_materials(replenish_coords, threshold, qty) except Exception: 打印`——补货异常只打印，然后仍继续退出流程；
+   - `_exit_game(wg_cfg.get('exit_method','taskkill'))` → 检查 `_user_stop` → `exit_wegame()` → `_wait_check(3)` → 完成提示；
+   - 异常不触发重试、不写 `estimated_end`、不置 `_cycle_has_failure`。
+5. 全部账号后 `exit_wegame()`；`finally: after(0, _on_scheduler_stopped)`。
+
+### 4.3 补货步骤与坐标（`core/replenishment.py`）
+
+`do_replenish_materials(coords, threshold, quantity)`：
+
+1. 导航（步骤 9–12）：点击 `dep_tab` 部门标签 → `quartermaster` 军需处 → `medical_dep` 医疗部门 → `collectibles_tab` 收集品界面，每步 `jitter_sleep(1)`。
+2. 材料顺序固定：钛合金（`materials.titanium_alloy`）→ 高级燃料（`materials.advanced_fuel`）。每种：
+   - `click_position(mat['click'])` → `jitter_sleep(1)`；
+   - 取该材料的 `quantity_region`，按 `pyautogui.size()[0] / 1920` 缩放 `x,y,w,h`（`max(1,...)` 保护宽高）；`ImageGrab.grab` → 灰度 → Otsu（无 50 下限）→ `OCR_quantity()`（`--psm 7` 数字白名单；空/`ValueError` → 0）；
+   - 若 `current_qty >= threshold`：打印并跳过该材料（不点按钮）；
+   - 否则点击 `increase_btn` 共 `quantity` 次（每次 `jitter_sleep(0.3)`）→ 点击 `fill_btn`（1s）→ 点击 `buy_btn`（1s）→ 再次点击 `buy_btn`（2s，第二次用于确认购买弹窗）。
+3. 两种材料都处理完后，**无条件**执行步骤 18–21：`keyboard.send('esc')`（1s）→ `warehouse_tab` 仓库（1s）→ `sort_btn` 整理（1s）→ `confirm_sort` 确认（1s）。
+4. 本模块不使用 `core.vision`/debug 截图/`stop_event`；等待均为不可中断 `jitter_sleep`；无分辨率校验、无界面切换检测；异常直接抛给 `_run_replenish_cycle` 的 `except`，后续材料与整理步骤会被跳过，但仍会继续退出游戏。
+
+当前 `config.yaml` 的 `replenish_coords`：
+
+| 键 | 值 |
+|----|----|
+| `dep_tab` | `[580, 55]` |
+| `quartermaster` | `[464, 107]` |
+| `medical_dep` | `[555, 680]` |
+| `collectibles_tab` | `[327, 127]` |
+| `materials.titanium_alloy.click` / `.quantity_region` | `[1173, 481]` / `[1668, 774, 12, 19]` |
+| `materials.advanced_fuel.click` / `.quantity_region` | `[305, 699]` / `[1593, 774, 12, 19]` |
+| `increase_btn` / `fill_btn` / `buy_btn` | `[1762, 833]` / `[1638, 935]` / `[1057, 754]` |
+| `warehouse_tab` / `sort_btn` / `confirm_sort` | `[319, 50]` / `[1210, 904]` / `[1749, 957]` |
+
+`click_position` 来自 `core.wegame_switcher`（按 1920×1080 基准缩放 + ±3px 抖动）；`quantity_region` 在本模块内单独缩放。Tesseract 路径：`replenishment` 在导入时调用 `resolve_tesseract_path()`（**不传 `TESSERACT_PATH` 配置值**），找到 `dist/Tesseract-OCR` 或 `Tesseract-OCR` 即写入 `pytesseract.pytesseract.tesseract_cmd`；若用户只走补货且未导入 `config_store`，自定义 `TESSERACT_PATH` 不会生效。
+
+## 5. 配置参考
+
+### 5.1 `config.yaml`
+
+| 分组 | 内容 / 使用情况 |
+|------|-----------------|
+| `departments` | 四部门 `tech/work/medical/armor` 按类别列出的物品名；GUI 配方的选项来源。当前物品表最后一次实质变更是 S10 赛季，S11/S12 只改了模式坐标，新增物品需手工补充 |
+| `departments_coords.dash_page` | 各部门 `free`/`free_size`（空闲检测）与 `timmer`/`timmer_size`（计时器） |
+| `list_black_spot`、`list_point`、`list_size`、`item_size` | 列表滚动点、截图区域与单元格面积参数 |
+| `price_point`、`price_size`、`price_position` | 交易行价格 OCR 区域与“购买”点击坐标 |
+| `buy_points`、`buy_positions`、`buy_size` | `buy_points` 用于缺料按钮白像素检测；`buy_positions` 用于进入购买的点击；`buy_size` 为检测块大小 |
+| `build_position` | 点击“建造”的位置 |
+| `tech_dep_region` | “技术中心”页面检测区域 |
+| `standard_screen` | `[1920, 1080]`，**当前代码未读取**（历史保留） |
+| `OCR_configs` | 各部门物品名 OCR 参数；`work` 带字符白名单 |
+| `OCR_factors` | 匹配阈值：tech 71 / work 96.5 / medical 80 / armor 80 |
+| `replenish_coords` | 补货全部坐标，见 4.3；全部字段均被使用 |
+
+### 5.2 `user_config.yaml`
+
+| 字段 | 当前仓库值 | 缺失时行为 / 生效时机 |
+|------|-----------|----------------------|
+| `tech/work/medical/armor` | 各 1 项 `[物品名, -1]` | 队列，`[物品名, 数量]`；数量 `-1` 无限，`0/1` 在制造后删除整项，`>1` 减 1；`update_wait_list()` 每轮重读；物品名不在 `config.yaml` 会抛 `ValueError` |
+| `auto_run_until_hour` | `11` | 仅多账号预约监控 + GUI 使用；缺失默认 `10`；语义为 `now_hour <= 值` 时自动执行（见 3.6） |
+| `TESSERACT_PATH` | `Tesseract-OCR\tesseract.exe` | `config_store` 导入时读取并解析；缺失会在 `config_store` 导入时 `KeyError` |
+| `hotkey` | `f8` | 仅 GUI 启动时读取一次；缺失默认 `f8` |
+| `debug_mode` | `false` | `config_store` 首次导入时读取并固定；缺失会在 `config_store` 导入时 `KeyError`。GUI 勾选只写回文件（见第 9 节） |
+| `auto_replenish.enabled/threshold/quantity` | `true / 3 / 2` | 缺失时 GUI fallback 为 `false / 3 / 3`；看门狗每次醒来只重读 `enabled`；阈值/数量由补货轮取 GUI 变量；GUI 保存由 `_save_user_config()` 写回（ruamel，保留注释） |
+
+### 5.3 `data/accounts.yaml`
+
+| 字段 | 说明 |
+|------|------|
+| `accounts[].name` | 显示名/日志前缀 |
+| `accounts[].click_pos` | 1920×1080 基准的账号点击坐标 |
+| `accounts[].enabled` | 仅启用账号参与制造、补货、预约；缺失视为启用 |
+| `accounts[].estimated_end` | `HH:MM` 或 `'—'`；手工设置参与排程，每轮运行后自动重算；`'—'` 与空值不参与排程和失败差值判定 |
+| `accounts[].scroll_before_click` | 点击账号前在账号列表向下滚轮次数；缺失/0 直接点击 |
+| `wegame.switch_account_btn_pos` | 步骤 1 切换账号按钮；缺失/假值跳过该步 |
+| `wegame.login_btn_pos`、`game_app_pos`、`launch_btn_pos`、`mode_btn_pos`、`dash_entry_pos` | 步骤 3/4/5/6/9 点击坐标 |
+| `wegame.wait_before_app`、`wait_game_launch`、`wait_before_space` | 步骤 4/6/7 等待秒数；GUI 默认值分别为 6/80/10，仓库示例值为 10/60/7 |
+| `wegame.exit_method` | `alt_f4` / `wm_close` / `taskkill`；无 GUI 控件；应用层缺失默认 `taskkill`；GUI 导航阶段固定文案错误地写“taskkill 强制结束” |
+| `wegame.loop_interval` | 无有效 `estimated_end` 时的预约降级间隔（秒），默认 28800 |
+| `wegame.wegame_path` | WeGame 路径；空/不存在时自动查找；仓库示例为作者本机路径 |
+| `wegame.craft_start_wait` | 历史遗留字段，**当前代码不读取**；`_save_accounts` 会原样写回 |
+
+已从运行逻辑中移除的旧配置：`user_config.yaml` 的 `background_mode`、`auto_update_recipes`（均无效果，旧文件保留会被忽略）；相关 `daily_fetcher` 已删除。
+
+## 6. 线程、停止信号与日志
+
+| 线程 | 创建者 | 停止方式 |
+|------|--------|----------|
+| 单账号 `MainWindow.worker_thread`（daemon） | “启动”/F8 | `stop_event.set()`；`main` 在可中断等待点返回；关闭窗口时 join 3s |
+| 多账号 `AccountPanel.scheduler_thread`（daemon） | “启动全部”、预约到点、手动补货、重试 | `_user_stop=True` 且 `stop_event.set()`；`_wait_check` 与 `main` 返回；关闭窗口时仅在 `_is_running` 真时 join 3s |
+| 预约监控 `_schedule_thread`（daemon） | 勾选“循环执行” | `loop_var=False` 或 `_user_stop=True`；线程自行退出；`_stop_schedule_monitor` 仅置引用为 None，**不 join**；关闭窗口**未显式停止** |
+| 补货看门狗 `_replenish_watchdog_thread`（daemon） | “启动全部”每次新建；勾选“循环执行”且当前无存活看门狗时新建 | 仅 `_user_stop=True` 令 `_wait_check` 返回；取消“循环执行”**不会**停止它；关闭窗口**未显式停止** |
+
+- `stop_event`（单账号/多账号 main 共用）：`_interruptible_sleep` 读取，供 `automator` 使用。
+- `_user_stop`（`AccountPanel` 实例）：`_wait_check`、`_login_and_navigate`、`_run_one_cycle`、`_run_replenish_cycle`、看门狗检查。`_start_scheduler`/`_start_one_cycle`/`_start_replenish_cycle`/`_start_schedule_monitor` 会把它重置为 `False`。
+- 关闭窗口 `_on_close`：注销热键 → 若单账号 worker 存活则 set + join 3s → 仅当 `account_panel._is_running` 为真时 `_stop_scheduler()` 并 join `scheduler_thread` 3s → 恢复 stdout/stderr → `destroy()`。未停止预约监控线程、看门狗，也未清 `loop_var`；它们为 daemon，随进程退出结束。
+- 日志：`gui/app.py` 在隐藏控制台（`sys.stdout` 为空）时把 stdout/stderr 重定向到按 `gui/app.py` 的 `__file__` 上两级计算的 `log/app.log`（`open(..., 'w')`，每次启动截断；源码模式即仓库根 `log/`）；`MainWindow.__init__` 构造完成后把 stdout/stderr 换成 `_StdoutRedirector`，之后所有 `print` 带时间戳进入 `log_queue`，由主线程每 100ms 追加到单账号页“运行日志”。多账号日志也输出到同一个日志框。`status_queue` 只把 `None` 当作单账号线程结束哨兵；多账号写入的元组被忽略。
+
+## 7. 运行环境与资源定位
+
+- Python 3.11，Windows；依赖见 `requirements.txt`（含 pywin32、keyboard、pyautogui、pytesseract、opencv、rapidfuzz、ruamel.yaml、psutil 等）；测试依赖 `requirements-dev.txt`（pytest）。
+- `core.utils.project_root()`：源码模式为仓库根（`core` 的父目录）；`sys.frozen` 时为 `sys.executable` 所在目录。`config.yaml`、`user_config.yaml`、`data/accounts.yaml`、`log/`（`cs.OUTPUT_DIR`）都基于它定位；`gui/app.py` 的 `log/app.log` 是例外（按 `__file__` 计算）。
+- Tesseract：`resolve_tesseract_path(configured_path=None)` 依次检查 `configured_path`（**原样判断，相对路径按 CWD，不相对项目根**）、`project_root()/dist/Tesseract-OCR/tesseract.exe`、`project_root()/Tesseract-OCR/tesseract.exe`，返回第一个存在的路径，否则 `None`。
+  - `config_store` 导入时用 `user_config['TESSERACT_PATH']` 调用；都找不到时仍把配置原字符串赋给 `pytesseract.pytesseract.tesseract_cmd`。
+  - `replenishment` 导入时不带配置值调用，只按后两档定位；找到时覆盖 `tesseract_cmd`（都没找到则不动已有设置）。
+- 分辨率：`config_store.set_screen_resolution()` 只接受精确白名单 `{(1920,1080), (2560,1440), (3840,2160)}`，否则抛 `IncorrectResolution`；仅单账号 `main()` 会调用并校验。多账号 WeGame 点击与补货按 `pyautogui.size()[0]/1920` 独立缩放，**不校验分辨率**。`click_at()` 本身不缩放；`automator.click_position()` 使用已缩放的 `cs.departments_coords`；`wegame_switcher.click_position()` 与补货点击每次按当前宽度缩放。
+- 打包见 [PyInstaller 打包设计](superpowers/specs/2026-06-19-pyinstaller-packaging-design.md)；构建脚本硬编码本机 conda 环境，且要求从仓库根执行。
+
+## 8. 测试与调试
+
+- `pytest tests`（或 `conda run -n deltaforce python -m pytest tests`）：3 个测试文件、33 个用例（2026-12-14 校对时全部通过）：
+  - `test_utils.py`：`calc_jitter`、编码回退、`project_root`、YAML 往返、`resolve_tesseract_path`、`click_at`；
+  - `test_ocr.py`：`best_match_item`、`time_to_seconds`；
+  - `test_account_panel.py`：`parse_end_time`。
+- 测试不启动游戏、不需要真实桌面输入，但需要 Windows 与 `requirements.txt` 的完整依赖（`test_account_panel` 会导入 `gui.account_panel`，连带 tkinter/OpenCV/pyautogui/psutil/win32gui/wegame_switcher/replenishment）；`test_resolve_tesseract_missing_falls_back` 依赖本地存在被 `.gitignore` 的 `dist/Tesseract-OCR/tesseract.exe`，干净 clone 下会失败。没有调度、看门狗、配方保存、补货或 GUI 的测试。
+- 调试函数：`main.list_OCR_test(department, categories)`（需游戏窗口与列表页，OCR 列表物品）、`test1()`（枚举可见窗口）、`test2()`（校验配置并**真实消耗 `user_config.yaml` 中 tech 队列首项**，谨慎运行）。
+- `scripts/test_ocr_qty*.py`、`scripts/test_scan_full.py`：本地遗留的补货数量 OCR 实验脚本（`.gitignore` 未纳入版本控制），区域仍是旧的 `(1596, 775, 9, 17)`，仅作历史参考，不代表当前实现。
+- debug 模式：`user_config.yaml` 的 `debug_mode: true` 或 GUI 勾选（写回文件，生效时机见第 9 节）；每轮 `dash_page` 开始清空 `log/`。`screenshot()` 按 `{时间戳}_{hint}_original|_gray|_binary|_combinedBinary.png` 保存四张；`cropImage()` 保存 `{时间戳}_cropped_{x},{y},{w},{h}.png`；`is_main_page()` 失败图无论开关都会保存为 `{时间戳}_main_page_fail_full.png` 与 `{时间戳}_main_page_fail_region_{x},{y},{w},{h}.png`。源码模式下 `python main.py` 可直接看到控制台输出；GUI 中看日志面板。
+
+## 9. 已知实现限制与注意点
+
+以下为按当前源码核对的现状（多数为行为特点或待修问题，本次仅修订文档，不改代码）。带“需实机验证”的条目是静态推导，未在游戏/EXE 环境验证。
+
+1. **配置读取时机**：`debug_mode`、`TESSERACT_PATH`、`hotkey` 都只在启动/首次导入时读取一次。GUI 勾选调试模式只写文件：在首次启动自动化（首次 `import main` 加载 `config_store`）之前修改可生效；已经跑过一轮后再改，同一进程内不生效，需要重启程序。热键修改也需要重启。`TESSERACT_PATH` 修改同理。补货模块自身不读 `TESSERACT_PATH`：纯补货（进程内从未导入 `config_store`，例如只点“手动补货”）时它会按 `dist/` 或根候选定位，自定义路径不生效且重启也不会生效；一旦本进程跑过制造并导入 `config_store`，全局 `tesseract_cmd` 会被解析后的配置值覆盖，之后的补货 OCR 也会沿用该值。
+2. **`auto_run_until_hour` 语义**：只影响多账号预约监控，且是 `now_hour <= 值`（小时级、含该整小时）。默认 11 → 00:00–11:59 自动；23 → 全天自动；0 → 仅 00:00–00:59 自动，01:00 起弹窗。对单账号、手动“启动全部”、补货均无效。缺失时 fallback 为 10，仓库文件为 11。
+3. **“循环执行”交互**：在一轮运行中勾选不会启动监控（且之后不会自动补启）；“启动全部”会取消正在等待的预约监控；弹窗选“否”或停止后 `loop_var` 不会自动取消勾选；预约等待期间“停止”按钮禁用；仅等待预约时 F8 会启动单账号而不是停止预约，且单账号与预约监控可并存（到点可能再起多账号）。
+4. **看门狗生命周期**：只在本次进程内点过“启动全部”或勾过“循环执行”后存在；取消勾选不会停止已启动的看门狗（`_stop_schedule_monitor` 不置 `_user_stop`），之后 2:00 仍可能直接开始补货；点“停止”或退出程序才会停。`_start_scheduler` 每次新建 watchdog（未判存活），反复“启动全部”可能并存多个，同一 2:00 可能重复触发（静态推导，需实机验证）。
+5. **2:00 定时精度**：看门狗用 `_wait_check` 分段等待，每段实际 `jitter_sleep(0.5)`（约 0.4–0.6s）但按 0.5s 累加，长时间等待可能提前/延后；醒来后不重新校验当前时间是否 >= 02:00，因此理论上存在提前触发或同一天重复触发的可能（静态推导，需实机验证）。
+6. **失败判定/重试盲区**：`_cycle_has_failure` 只由 WeGame 激活失败、导航失败、外层异常、完成时间差 >8h（需至少 2 个有效 HH:MM）置位。`single_cycle` 内部页面检测失败/异常不置位，通常写 `'—'`，不会触发重试；仅预约模式重试；`_retry_count` 在重试分支耗尽（>3）后不清零，只有进入 `else` 分支（无失败，或非预约重试条件：非监控、未勾选循环执行、已停止）才清零，因此之后再次进入可重试的失败轮时可能因计数仍 >3 而不再重试；重试立即开始、无额外延迟。单账号模式或仅 1 个启用账号时，没有完成时间差保护。
+7. **`remain_times` 与 tech 排除**：`dash_page()` 返回列表不含“空闲且无队列”的部门，长度不固定；`_run_one_cycle` 固定用 `[1:]` 排除下标 0 并假定它是 tech。若 tech 无队列而其他部门在制造，下标会错位；仅 tech 有制造时会得到 `'—'`。这是当前完成时间估算的已知隐患。
+8. **重试轮“新完成”分支**：忽略 `list_page()` 返回值，无条件把部门加入 `processing_department` 并 `has_new_work=True`；之后重试不再处理该部门。首轮和新空闲分支会检查 `list_page` 返回值。
+9. **停止不是硬中断**：`craft`、`buy_material`、`initalize_preparation`、`scroll_down_x4` 中的等待不检查/忽略停止返回值；补货流程完全不检查停止；`_wait_check` 只认 `_user_stop`、不认 `stop_event`；`_interruptible_sleep` 只认 `stop_event`。GUI 停止可能在一次购买/整理/点击序列结束后才生效。
+10. **`estimated_end` 细节**：手工设置会被下一轮实际运行覆盖；“无需制造”的 `'—'` 在编辑对话框里显示为空，不改直接确定会写回 `''`（效果相同但丢失标记）；仅含 tech 在制造时结果为 `'—'`（见第 7 条）。
+11. **坐标采集与缩放**：GUI 的“获取/获取鼠标位置”记录的是 `pyautogui.position()` 物理像素；WeGame/账号坐标按 1920×1080 基准缩放，在 2K/4K 下直接捕获的值会被二次缩放。应在 1920×1080 下采集，或手工换算为 1080p 基准值。补货的 `quantity_region` 也按宽度缩放；补货流程不校验分辨率。
+12. **退出方式**：无 GUI 输入控件；`exit_method` 由 `data/accounts.yaml` 决定（缺省 `taskkill`），底层 `exit_game()` 自身默认 `alt_f4`；GUI 步骤 11 的固定文案错误地写“taskkill 强制结束”。所有退出/窗口存在性判断依赖精确标题 `三角洲行动  `（末尾两空格）；标题变化会被视为窗口不存在。
+13. **购买材料**：`buy_material()` 实际只返回 `-1`/`None`，`initalize_preparation()` 的 `price == 0` 分支不可达；`None` 时不发 `esc` 就重检缺料按钮，若界面未切回导致误判“已无缺料”，`craft()` 会在未成功购买时点击建造并消耗队列（需实机验证）。`find_buy_state()` 依赖全屏二值图的白色像素占比 ≥5%。
+14. **Python/PyAutoGUI FAILSAFE**：`pyautogui.FAILSAFE = False` 只在导入 `core.wegame_switcher` 时设置。GUI 启动会经 `account_panel` 导入它；裸 CLI `python main.py` 不导入该模块，FAILSAFE 保持默认 `True`。`click_at` 的抖动范围 ±3px、移动 0.2–0.5s；大部分等待用 `jitter_sleep`/`_interruptible_sleep`（±20%，超过 150s 时抖动封顶 ±30s，结果下限 0.1s），唯一未经抖动的固定 sleep 是 `scroll_down_x4` 内每次滚轮后的 `pyautogui.sleep(0.1)`；`keyboard.send` 不附带 sleep。
+15. **配置文件写回**：`_save_accounts()` 会把内存中的 `accounts`+`wegame` 整体写回；运行中外部修改后经 GUI 保存/启动会被旧内存值覆盖。`_save_wg_config()` 失败（如坐标非数字）只弹错误框，`_start_scheduler()` 不检查返回值仍继续启动。预约监控每轮开头重读账号文件，未保存的 WeGame 界面修改（包括 `loop_interval`）可能被丢弃。`_save_user_config()` 仅写 `auto_run_until_hour` 与 `auto_replenish`；阈值/补货量 Spinbox 只有点箭头才触发保存，手输后不落盘但补货轮会直接读取界面变量。
+16. **未使用的配置/依赖**：`config.yaml` 的 `departments_coords.standard_screen` 与 `data/accounts.yaml` 的 `wegame.craft_start_wait` 代码不读取；`user_config.yaml` 的 `background_mode`、`auto_update_recipes` 已移除；`requirements.txt` 中 `beautifulsoup4` 为已删除 `daily_fetcher` 的遗留依赖；`Pillow` 被直接 import 但仅在依赖链中间接声明；`PyInstaller` 未列入 requirements；`build.spec` 头注释的 `conda run` 用法与 `build.bat` 实际调用不一致。
+17. **测试/构建前提**：`test_resolve_tesseract_missing_falls_back` 依赖未入库的 `dist/Tesseract-OCR`；`build.bat`/`build.spec` 硬编码 `D:\Anaconda3\envs\deltaforce`、`PROJECT_ROOT=os.getcwd()`（须从仓库根运行），并依赖 `dist/Tesseract-OCR` 存在；干净 clone 需自行准备 Tesseract 与 PyInstaller 才能构建或完整测试。
+18. **杂项**：GUI 窗口标题仍是 `v1.0`；`main.test2()` 会真实消耗队列；`scripts/` 为未入库的过时 OCR 实验脚本；`补货流程` 为根目录跟踪的速查笔记（已按当前实现更新，以 `config.yaml`/源码为准）。
+
+## 10. 文档索引与维护
+
+| 文档 | 定位 |
+|------|------|
+| [README.md](../README.md) / [readme.en.md](../readme.en.md) | 面向使用者：安装、配置、操作步骤、注意事项、开发/测试入口 |
+| [AGENTS.md](../AGENTS.md) | 面向编码助手/开发者：定位、运行方式、模块要点、测试、版本历史与文档索引 |
+| 本文 | 当前实现的架构、流程、配置与已知限制（源码级设计说明） |
+| [PyInstaller 打包设计](superpowers/specs/2026-06-19-pyinstaller-packaging-design.md) | 现行构建流程、前置条件、产物结构与资源定位 |
+| [制造材料补货设计](superpowers/specs/2026-07-13-replenishment-design.md) | 现行补货设计（原设计稿标题保留，内容已按实现校对） |
+| [补货实施计划（历史）](superpowers/plans/2026-07-13-replenishment-plan.md) | 已完成的旧实施计划，仅归档；不再作为实现依据 |
+| [补货流程](../补货流程) | 根目录速查笔记（步骤 9–21 与坐标）；以 `config.yaml` 与源码为准 |
+
+维护约定：修改流程、配置字段、默认值、GUI 控件或线程/调度行为时，同步更新本文、AGENTS 与 README（中英）；历史计划只在顶部保留归档说明，不再改写其正文。

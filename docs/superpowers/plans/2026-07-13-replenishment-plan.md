@@ -1,6 +1,19 @@
-# 制造材料补货功能实施计划
+# 制造材料补货功能实施计划（历史归档）
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **⚠️ 归档说明（2026-12-14 校对）**
+>
+> 本文是 2026-07-13 补货功能实施前编写的**历史计划**，功能已于 2026-07-13/14 实现（`f50cd19`、`3548fda`、`f65dcbb`、`dcbb0de`、`22c7aa0`、`8e2493f` 等），其后代码又经历 `core/` 包重构与多轮调整。**本文不再维护、不要照此执行**；未勾选的 `- [ ]` 仅保留当时计划的原貌，不代表待办。
+>
+> 当前实现请以以下文档/源码为准：
+> - [docs/architecture.md](../../architecture.md) — 当前架构、流程、配置与已知限制
+> - [制造材料补货功能设计（现行实现）](../specs/2026-07-13-replenishment-design.md) — 现行补货设计、步骤/坐标、调度与错误处理
+> - `config.yaml`、`core/replenishment.py`、`gui/account_panel.py` — 唯一事实来源
+>
+> **与本文旧设计的主要差异（摘要）**：模块已移至 `core/replenishment.py`，导入路径为 `core.wegame_switcher`/`core.utils`；补货坐标改为每材料 `{click, quantity_region}`，区域 `12×19`、`buy_btn [1057, 754]`，并新增 `warehouse_tab`/`sort_btn`/`confirm_sort`；触发固定每日 2:00 单点，取消了“2:00–5:00 窗口”和“3 点前/后有预约”的分支；`do_replenish_materials` 增加 `coords` 参数；购买按钮连续点击两次，完成后无条件整理仓库（步骤 18–21）；GUI 控件位于控制面板第二行、文案为“每日2点自动补货”并带“手动补货”按钮；补货调用 `_login_and_navigate(..., skip_step9=True)`；错误处理仅在外层捕获，原计划中“购买界面未弹出则跳过该材料”等细项未实现。
+>
+> 下面的正文仅作历史过程记录；其中旧 YAML 结构、函数签名、行号与断言（例如 `assert len(rc['quantity_region']) == 4`）均已失效，请勿运行或引用。
+
+> **For agentic workers（历史）:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在多账号模式下实现每天 2-5 点自动补货钛合金和高级燃料
 

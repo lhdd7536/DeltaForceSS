@@ -1,9 +1,42 @@
-步骤9点击部门坐标(580,55)
-步骤10点击军需处(464,107)
-步骤11点击医疗部门(555,680)
-步骤12点击收集品界面(327,127)
-步骤13点击制造物品钛合金(1173,481)或高级燃料(305,699)
-步骤14识别数量坐标左上(1596,775)右下(1605,792)，若识别数量并非小于阈值则直接进行下一个制造材料补充，若两个制造材料都补充完毕则退出游戏
-步骤15点击增加购买数量(1762,833)
-步骤16点击一键补齐(1638,935)
-步骤17点击购买(970,754)
+制造材料补货流程速查（当前实现）
+================================
+
+说明：本文件是人工速查笔记，2026-12-14 已按 config.yaml 与 core/replenishment.py 校对。
+坐标以 1920×1080 为基准；键名与最终值以 config.yaml 的 replenish_coords 为准。
+完整说明见 docs/superpowers/specs/2026-07-13-replenishment-design.md 与 docs/architecture.md。
+
+前置：多账号“手动补货”或每日 2:00 看门狗触发；_login_and_navigate(..., skip_step9=True)
+      完成步骤 1-8（登录并到达游戏主菜单），补货模块自行完成下列步骤 9-21。
+
+步骤 9  点击部门标签                 dep_tab           (580, 55)
+步骤 10 点击军需处                   quartermaster     (464, 107)
+步骤 11 点击医疗部门                 medical_dep       (555, 680)
+步骤 12 点击收集品界面               collectibles_tab  (327, 127)
+
+对每种材料（顺序：钛合金 → 高级燃料）：
+步骤 13a 点击钛合金                  materials.titanium_alloy.click  (1173, 481)
+步骤 13b 点击高级燃料                materials.advanced_fuel.click   (305, 699)
+步骤 14  OCR 当前库存数量：
+         钛合金 quantity_region     [1668, 774, 12, 19]
+         高级燃料 quantity_region   [1593, 774, 12, 19]
+         （区域在本模块内按当前宽度/1920 缩放；PIL 截图 → 灰度 → Otsu → 数字 OCR）
+         若识别数量 >= threshold，跳过该材料的步骤 15-17，直接处理下一材料；
+         OCR 失败返回 0，按低于阈值处理。
+步骤 15 点击“增加购买数量” quantity 次   increase_btn   (1762, 833)
+步骤 16 点击“一键补齐”                   fill_btn       (1638, 935)
+步骤 17 点击购买并确认购买弹窗（连续点击两次） buy_btn   (1057, 754)
+
+两种材料处理完毕后，无论是否实际购买，都执行整理仓库：
+步骤 18 按 ESC（关闭收集品界面）        键盘 esc
+步骤 19 点击仓库                         warehouse_tab  (319, 50)
+步骤 20 点击整理                         sort_btn       (1210, 904)
+步骤 21 点击确认整理                     confirm_sort   (1749, 957)
+
+补货配置（user_config.yaml）：
+  auto_replenish.enabled    是否启用（看门狗每次 2:00 醒来重读）
+  auto_replenish.threshold  低于该值触发补货
+  auto_replenish.quantity   “增加购买数量”点击次数
+  补货轮运行时 threshold/quantity 取 GUI 当前 Spinbox 的值；GUI 保存见 docs/architecture.md。
+
+旧版笔记中被替换的内容：旧统一数量区域 (1596,775)-(1605,792) 与旧购买坐标 (970,754) 已失效；
+每材料独立 quantity_region、购买点击两次、步骤 18-21 均已实现。
