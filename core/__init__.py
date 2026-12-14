@@ -7,4 +7,12 @@
 - automator — 单账号制造业务流程
 - wegame_switcher — WeGame 窗口管理
 - replenishment — 制造材料补货
+- debug_capture — 独立调试截图捕获
+- anchors — 登录链画面锚点（模板 / ROI / OCR 语义锚点）
+- foreground_watch — 登录链前台切换事件监听
+- tesseract_runtime — pytesseract 子进程 CREATE_NO_WINDOW 补丁（防止控制台窗口抢前台）
 """
+
+from core.tesseract_runtime import patch_pytesseract_no_console
+
+patch_pytesseract_no_console()

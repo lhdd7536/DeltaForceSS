@@ -82,7 +82,7 @@ taskkill //f //pid <进程ID>
 
 ## 架构速查
 
-代码按职责收敛为 `core/` 包：`utils`（共享工具）、`config_store`（配置与全局状态）、`vision`（截图/图像）、`ocr`（识别/匹配）、`automator`（单账号业务流程）、`wegame_switcher`（WeGame 窗口与点击导航）、`replenishment`（补货）。`main.py` 为薄壳（重导出 `core.automator.main` 与蜂鸣/滚动/异常，另含调试函数和 CLI 入口），`gui/` 为界面，`tests/` 为 pytest，`scripts/` 为未入库的旧 OCR 实验，`packaging/` 为打包钩子。
+代码按职责收敛为 `core/` 包：`utils`（共享工具）、`config_store`（配置与全局状态）、`vision`（截图/图像）、`ocr`（识别/匹配）、`automator`（单账号业务流程）、`wegame_switcher`（WeGame 窗口与点击导航）、`replenishment`（补货）、`debug_capture`（独立调试截图捕获）、`anchors`（登录链模板/ROI/OCR 语义锚点）、`foreground_watch`（登录链前台切换事件监听）、`tesseract_runtime`（pytesseract 子进程无控制台补丁）。`assets/anchors/` 放锚点模板（PNG，由 `build.spec` 打进 `_internal/assets/anchors`）。`main.py` 为薄壳（重导出 `core.automator.main` 与蜂鸣/滚动/异常，另含调试函数和 CLI 入口），`gui/` 为界面，`tests/` 为 pytest，`scripts/` 为未入库的旧 OCR 实验，`packaging/` 为打包钩子。
 
 深入细节（每一步的返回值、边界、GUI 线程时序）见 [docs/architecture.md](docs/architecture.md)。以下是维护时最常踩到的要点。
 
@@ -118,7 +118,7 @@ taskkill //f //pid <进程ID>
 以 `AccountPanel` 为入口，按 `data/accounts.yaml` 中 `enabled` 为真的账号顺序执行；`_run_one_cycle()` 逐账号完成“激活 WeGame → 登录导航（步骤 1–9）→ 一轮制造（步骤 10）→ 退出游戏（步骤 11）→ 退出 WeGame”。
 
 - **激活 WeGame** `activate_wegame()`：先最多 6 次（约 1s 间隔）按 `wegame.exe` 进程的可见窗口查找（优先标题含 wegame）→ 找到则 `bring_to_foreground`（成败均继续）+ 0.5s 返回句柄。找不到 → `exit_wegame()` 强杀 + 1s → 等 7s → 路径（配置值，空/不存在时 `_find_wegame_path()`：运行中进程 exe → Program Files 常见路径 → `C:\wegame` → D–H 盘 `\Tencent\wegame\wegame.exe`）→ `os.startfile` → 最多 12 次（约 2s/次）查窗口；找到后等 3s → 置前 → 等 2s 返回；约 24s 未见窗口返回 None。
-- **导航 `_login_and_navigate(account, wg_cfg, skip_step9=False)`**：步骤 1 `switch_account_btn_pos` 为真才点击账号管理；步骤 2 按 `scroll_before_click` 选择 `scroll_then_click`（±3 抖动、滚 -120 N 次、再同位置点击）或 `click_account`；步骤 3 `click_login`；步骤 4 等 `wait_before_app` 后读取前台进程，名称含 `gameinput` 才杀 GameInputSvc，等 0.5s 后点击三角洲应用；步骤 5 点击启动；步骤 6 在 `wait_game_launch` 内轮询窗口出现，出现后仍等满总时长，再 `bring_to_foreground` → 等 1s → **连续两次**点击 `mode_btn_pos`（各 +1s）；步骤 7 等 `wait_before_space` 后 3 次空格（各 0.5s）；步骤 8 Tab（+0.5s）→ 等 1s；步骤 9 `skip_step9=False` 才点击 `dash_entry_pos`（补货时传 True 跳过）。
+- **导航 `_login_and_navigate(account, wg_cfg, skip_step9=False)`**：登录链等待已改为 `core/anchors.py` 的画面锚点轮询（`_wait_for_anchor` 最多每 0.5s 检查一次，超时/停止返回 False 并中止后续点击）：步骤1前 `check_login_button` → 可选步骤1后 `check_account_list_open`（暗像素占比 >0.75 **且** 登录按钮模板分 <0.70，即下拉面板遮住按钮）→ 步骤2后 `check_login_ready`（**只要求登录按钮模板 ≥0.88**；下拉面板暗像素占比仅用于调试，深色登录背景可达 0.71，不能再用 <0.50 判收起）→ 步骤3后 `check_game_app_tile` → 步骤4 `click_game_app` 后 `check_launch_button` → 步骤5 `click_launch_btn` 后保留原窗口轮询+等满 `wait_game_launch`，再用 `_ensure_game_foreground` 反复 `bring_to_foreground` 并校验前台（超时/失败→False，不 OCR）。只有游戏窗口在当前前台（同 hwnd/同 PID）时才对整屏做 `check_mode_label`：OCR 找“烽火地带”（PSM11 1.0×、未确认再 1.5×；候选放大 2× PSM6 合并成完整词、fuzzy≥85），用 OCR 框中心连续点击两次（**不再使用 `mode_btn_pos`**）。**前台校验覆盖 OCR 前后和点击瞬间**：`_check_mode_label` 在 OCR 前验前台，OCR 完成后再验一次；若耗时约 3s 的 OCR 期间 WeGame 弹窗抢走前台，则作废本次命中并重试（必要时重新 `bring_to_foreground`）。外层 `mode_attempt` 最多 3 次：OCR 后、`_capture` 后都再验前台，第一次点击后若前台被抢则跳过第二次点击并转入状态等待。**后续大厅/弹窗/菜单锚点也都有前台门禁**（`_detect_game_state_for(hwnd)`、`_check_menu`）；`_wait_for_game_lobby` 在前台丢失时最多每秒尝试一次重新置前。2026-12-15 的误点根因是 OCR 完成后未复核前台：OCR 前的游戏截图命中，3.3s 后前台已变成 WeGame/桌面；**事后那张 WeGame 页面截图并不含“烽火地带”，对它重新 OCR 返回 None**。步骤7 `_wait_for_game_lobby(name, timeout, hwnd=hwnd)`：`popup_continue` 模板命中优先 → 每次 `press_space()` 一次、最多3次；`lobby_hud` 连续两次命中才通过；`unknown` 继续等；超时 `max(20, wait_before_space×2)`s → False。步骤8 `_tab_and_wait_main_menu(name, timeout, hwnd=hwnd)`：`press_tab()` 后等 `topnav_teqinchu` 模板；超时则按当前状态：弹窗→关闭并等大厅后重试 Tab，仍是大厅→重试 Tab，unknown 或前台非游戏→False，最多2次。WeGame 锚点超时 `max(5, wait_before_app+5)`s，菜单锚点超时 `max(10, wait_before_space)`s。`wait_before_app`/`wait_before_space` 不再直接固定休眠；步骤9 `skip_step9=False` 才点击 `dash_entry_pos`。
 - **步骤 10**：`main(stop_event, status_callback=_capture_callback, single_cycle=True)`；回调把 `remain_times` 存闭包并往 `main_window.status_queue` 放 `(remain_times, wait_list)` 元组（`MainWindow._poll_loop` 只认 `None` 哨兵，元组被丢弃；完成时间用闭包变量）。完成后 `valid_times = [t for t in latest_remain_times[1:] if t > 0]`，`min` 正值 → `now + 秒数` 的 `%H:%M` 写入 `estimated_end`，否则写 `'—'`；每个账号处理完即 `_save_accounts()`。**固定排除下标 0，假定为 tech**；`dash_page` 列表可能缩短导致错位（见限制）。
 - **步骤 11 / 退出**：`wg_cfg.get('exit_method', 'taskkill')` 传给 `_exit_game()`；`exit_game(method='alt_f4')` 底层默认是 `alt_f4`，支持 alt_f4 / wm_close / taskkill，未知 method 静默无操作；`_exit_game()` 最多轮询 30s（每轮 jitter_sleep(1)）等待窗口消失，超时再 taskkill；随后 `exit_wegame()` + `_wait_check(3)`。
 - **失败判定 `_cycle_has_failure`**：WeGame 激活失败、导航失败、外层异常、或至少 2 个账号有有效 `estimated_end` 且分钟差跨天修正后 > 480（8h）。`main(single_cycle=True)` 内部异常/`IncorrectPageError` **不置失败标志**，通常写 `'—'`。仅预约模式（`_is_monitoring` 且 `loop_var.get()` 且未停止）重试，`_retry_count` 最多 3 次，重试在 finally 里直接 `_start_one_cycle()` 新起线程并 `return`（本轮不执行追加补货）；重试耗尽（>3）后不清计数，只有进入 `else` 分支（无失败，或非预约重试条件：非监控、未勾选循环执行、已停止）才清零，因此之后再次失败可能不再重试。
@@ -159,19 +159,20 @@ taskkill //f //pid <进程ID>
 - `TESSERACT_PATH` — 启动/导入时解析；缺失会使 `config_store` 导入 `KeyError`
 - `hotkey` — 仅 GUI 启动时读取一次，缺失 fallback `f8`
 - `debug_mode` — `config_store` 首次导入时固定；缺失会使导入 `KeyError`；GUI 勾选只写文件，见限制
+- `debug_capture` — 独立调试截图捕获开关，仓库值 `true`，缺失按 `false`；每次调用按文件 mtime 缓存读取，改后即时生效；环境变量 `DF_DEBUG_CAPTURE=1/0` 优先（`DF_DEBUG_CAPTURE_DIR` 覆盖输出根目录）。已接入 `_login_and_navigate` 的 8 个“动作前”关键点（`login_00_start`、`login_02_before_click_account`、`login_03_before_click_login`、`login_04_before_click_app`、`login_05_before_click_launch`、`login_06_before_click_mode`、`login_07_before_tab`、`login_08_before_step9`，`phase='before'`，extra 带 `account`/`skip_step9`；补货路径也经过这些点）；锚点等待超时还会尝试 `snapshot('anchor_timeout', phase='timeout')`。补货内部、制造与其他流程不采集，无逐秒 tick。同开关下，`_run_one_cycle` / `_run_replenish_cycle` 起止时还会启停 `foreground_watch`，把前台切换事件流追加到同一会话目录的 `foreground_events.jsonl`（并打印 `[前台监听]` 日志）
 - `auto_replenish` — `enabled/threshold/quantity`；仓库当前 `true/3/2`，缺失 fallback `false/3/3`
 
 ### `data/accounts.yaml`
 
 - `accounts` — `name`、`click_pos`（1920×1080 基准）、`enabled`（缺失视为 true）、`estimated_end`（`HH:MM` 或 `'—'`；程序自动写入，也可在账号对话框设置；下一轮会被覆盖）、`scroll_before_click`
-- `wegame` — 坐标 `switch_account_btn_pos`（可选，假值跳过步骤1）、`login_btn_pos`、`game_app_pos`、`launch_btn_pos`、`mode_btn_pos`、`dash_entry_pos`；等待 `wait_before_app`、`wait_game_launch`、`wait_before_space`（GUI fallback 6/80/10，仓库示例 10/60/7）；`exit_method`（alt_f4/wm_close/taskkill，默认 taskkill，GUI 无控件）；`loop_interval`（默认 28800）；`wegame_path`（示例为作者本机路径，空/不存在自动检测）；`craft_start_wait` 为历史遗留，**代码不读取**，保存时会原样写回
+- `wegame` — 坐标 `switch_account_btn_pos`（可选，假值跳过步骤1）、`login_btn_pos`、`game_app_pos`、`launch_btn_pos`、`dash_entry_pos`、`mode_btn_pos`（仍被 GUI 保存，但登录链已不使用，步骤6 用 OCR 动态中心）；`wait_game_launch` 仍是步骤6 窗口轮询并等满的秒数；`wait_before_app` / `wait_before_space` 不再固定休眠，改为各锚点等待时限的基准（`max(5, wait_before_app+5)`；`max(20, wait_before_space×2)` 与 `max(10, wait_before_space)`）。GUI fallback 6/80/10，仓库示例 10/60/7；`exit_method`（alt_f4/wm_close/taskkill，默认 taskkill，GUI 无控件）；`loop_interval`（默认 28800）；`wegame_path`（示例为作者本机路径，空/不存在自动检测）；`craft_start_wait` 为历史遗留，**代码不读取**，保存时会原样写回
 - 已移除的旧配置：`background_mode`、`auto_update_recipes`（`daily_fetcher` 已删除，旧键被忽略）
 
 ## 关键机制
 
 ### GameInputSvc.exe 抢前台处理
 
-- `bring_to_foreground()`：首次置前 + 1s 后检查前台 hwnd/PID 是否为目标；失败时**不判断当前前台进程是谁**，一律 `taskkill /f /im GameInputSvc.exe` 后重试一次（+1s 置前 +1s），返回最终是否成功；`activate_wegame` 即使置前失败也继续返回窗口句柄。
+- `bring_to_foreground()`：首次置前 + 1s 后检查前台 hwnd/PID 是否为目标；失败时**不判断当前前台进程是谁**，一律 `taskkill /f /im GameInputSvc.exe` 后重试一次（+1s 置前 +1s），返回最终是否成功；`activate_wegame` 即使置前失败也继续返回窗口句柄。每次调用打印 `[置前 HH:MM:SS.mmm]` 日志：开始时的目标与当前前台、`restore_window()` 的 `ShowWindow(SW_RESTORE)` 前后 visible/iconic、`SwitchToThisWindow` 后立即前台、第 1 次成功/失败、杀进程后第 2 次结果与耗时（含 hwnd/pid/进程/类名/标题/visible/iconic/topmost）。`_ensure_game_foreground` 每次 attempt 打印调用前后前台描述、目标窗口状态、`bring_ok`、是否游戏前台、累计耗时；`_foreground_description` 输出 hwnd/PID/进程/标题/class/visible/iconic。这些只是日志，不改变置前逻辑。
 - 步骤 4 点击三角洲应用前：仅当前台进程名小写含 `gameinput` 时才杀 GameInputSvc 并等 1s。
 
 ### 坐标与点击
@@ -234,7 +235,7 @@ taskkill //f //pid <进程ID>
 
 ## 测试
 
-- **pytest**（`tests/`，3 个文件、33 个用例；2026-12-14 校对时全部通过）：
+- **pytest**（`tests/`，7 个文件、60 个用例；2026-12-15 全部通过）：
 
   ```bash
   D:/Anaconda3/envs/deltaforce/python.exe -m pytest tests -q
@@ -244,11 +245,19 @@ taskkill //f //pid <进程ID>
 
   - `tests/test_utils.py`（9）：`calc_jitter`×2、编码回退×2、`project_root`、YAML 往返、`resolve_tesseract_path`×2、`click_at` 抖动
   - `tests/test_ocr.py`（8）：`best_match_item`×4、`time_to_seconds`×4
-  - `tests/test_account_panel.py`（16 参数化）：`parse_end_time`
+  - `tests/test_account_panel.py`（22）：`parse_end_time`×16 + 登录捕获 8 个点顺序与“位于对应动作前”×2（`skip_step9` False/True）+ `login_07` 弹窗状态单次空格后 Tab + 锚点超时返回 None 并触发 timeout 调试捕获 + 前台不是游戏窗口时跳过大厅/弹窗判定 + OCR 期间前台被抢走时作废命中、重新置前并重试
+  - `tests/test_anchors.py`（6）：模板文件/尺寸与搜索窗命中、登录就绪组合判定、弹窗优先的状态判定、OCR 粗扫→局部复检与 token 合并、无候选返回 None（OCR 用 fake `image_to_data`）
+  - `tests/test_debug_capture.py`（7）：开关配置/环境变量优先级、全屏+区域裁剪+清单写入、区域裁剪、label 清理、抓屏失败不抛异常、`ensure_session_dir` 在首次截图前创建会话
+  - `tests/test_foreground_watch.py`（4）：事件记录字段与 prev、SHOW/HIDE 仅记录 WeGame/游戏顶层窗口、最小化/还原事件；直接调用 `_on_event`，不注册真实钩子、不依赖桌面
+  - `tests/test_tesseract_runtime.py`（4）：`subprocess_args` 带 `CREATE_NO_WINDOW` 且保留 SW_HIDE/管道设置、补丁幂等、版本/语言检查经由的 `run/check_output` 代理也带该标志、已有 creationflags 合并
   - 特点：不启动游戏/不模拟输入；**但** `test_account_panel` 会导入 `gui.account_panel`（连带 tkinter、OpenCV、pyautogui、psutil、win32gui、wegame_switcher、replenishment，需 `requirements.txt` 的完整 Windows 依赖）；`test_resolve_tesseract_missing_falls_back` 依赖本地存在 `dist/Tesseract-OCR/tesseract.exe`（被 gitignore，干净 clone 下会失败）；没有调度、看门狗、配方保存、补货或 GUI 的自动化测试。
 - 调试函数：`main.list_OCR_test(department, categories)`（需游戏窗口与列表页）、`test1()`（枚举可见窗口）、`test2()`（校验配置并**真实消耗 `user_config.yaml` 中 tech 队列首项**，谨慎运行）。
 - `scripts/test_ocr_qty*.py` / `scripts/test_scan_full.py`：本地遗留的补货数量 OCR 实验（`.gitignore`，未纳入版本控制），硬编码旧的 `(1596,775,9,17)` 区域和 `dist/Tesseract-OCR`、`.img/材料库存.jpg`，不代表当前实现。
 - debug：`user_config.yaml` 的 `debug_mode: true` 或 GUI 勾选；每轮 `dash_page` 清空 `log/`；`is_main_page()` 失败图无论 debug 都会保存。
+- 独立调试捕获：`core/debug_capture.py` 的 `is_enabled()`/`snapshot(label, region=None, *, phase=None, full=True, extra=None)`；开启后（`debug_capture: true` 或环境变量）保存全屏 PNG（可选物理像素 `region` 裁剪图）并追加 `manifest.jsonl`（序号、时间、耗时、label/phase、region、屏幕分辨率、前台窗口、extra）到 `debug_capture/<时间>_<pid>/`；不写 `log/`，不会被 `dash_page` 清空；抓屏/保存失败只打印不抛异常。调用点：`AccountPanel._login_and_navigate` 内 8 个动作前关键点（`login_00_start`、`login_02_before_click_account`、`login_03_before_click_login`、`login_04_before_click_app`、`login_05_before_click_launch`、`login_06_before_click_mode`、`login_07_before_tab`、`login_08_before_step9`；最后一点在 `skip_step9=True` 补货路径也抓）；锚点等待超时还会尝试 `snapshot('anchor_timeout', phase='timeout', ...)`。补货内部、制造与其他流程不采集；无逐秒 tick。
+- 前台切换事件流：`core/foreground_watch.py`，与 `debug_capture` 同开关。`_run_one_cycle`/`_run_replenish_cycle` 开始时 `foreground_watch.start()`（`debug_capture.ensure_session_dir()` 补建会话），`finally` 里 `stop()`（重试/补货轮会重新启动、继续追加同一文件）；`_login_and_navigate` 找到游戏窗口后 `set_game_hwnd(hwnd)`，每账号开始先清空。独立线程用 `SetWinEventHook`（OUTOFCONTEXT）监听：`EVENT_SYSTEM_FOREGROUND`（全部）、最小化/还原（全部）、`EVENT_OBJECT_SHOW/HIDE`（仅顶层且进程为 `browser.exe`/`wegame.exe` 或 hwnd 等于目标游戏窗口）。每条记录写入 `debug_capture/<时间>_<pid>/foreground_events.jsonl` 并打印 `[前台监听 HH:MM:SS.mmm]`：`time/epoch/mono/event`、`hwnd/pid/process/class/title/visible/iconic/topmost/exists`、`is_game/game_hwnd`、`game`（游戏窗口当前状态）、FOREGROUND 的 `prev`、`dwms_event_time`。只监听，不发送键鼠、不改变前台；注册或写入失败只打印，不影响流程。
+- **Tesseract 隐藏控制台抢前台修复**：`core/tesseract_runtime.py`，`core/__init__.py` 导入时自动应用。根因：在 `console=False` 的 PyInstaller EXE 中，pytesseract 启动的 `tesseract.exe` 是新建控制台的进程；首次调用时 `get_tesseract_version()` 的 `subprocess.check_output(['tesseract','--version'])` 没带任何窗口标志，`run_tesseract()` 的 `subprocess_args()` 只带 `STARTUPINFO(SW_HIDE)` 而不带 `CREATE_NO_WINDOW`——隐藏的 `ConsoleWindowClass` 窗口曾成为 `GetForegroundWindow()`，约 200ms 后全屏游戏 `MINIMIZE_START`（iconic=True），WeGame 变为前台，OCR 结果因此被前台校验作废/重试。修复：包装 `pt.subprocess_args()` 返回的 kwargs 并 OR `creationflags=subprocess.CREATE_NO_WINDOW`，同时把 pytesseract 模块内的 `subprocess` 替换成代理（`Popen/run/check_output/check_call/call` 都补该标志），覆盖 `get_tesseract_version`/`get_languages` 这类不经过 `subprocess_args()` 的调用；`STARTUPINFO` 原样保留。幂等、非 Windows 空操作、不修改全局 subprocess 模块。
+- 登录链锚点：`core/anchors.py` + `assets/anchors/*.png`。`_wait_for_anchor` 轮询打印 `[锚点]`、OCR 打印 `[锚点OCR]`；`_ensure_game_foreground` 打印置前失败次数和当前前台进程/标题；`_wait_for_game_lobby` 打印双状态分数、空格次数与超时。锚点等待失败返回 `False`（上层 `_run_one_cycle` 记该账号导航失败），不会继续点击；`_user_stop` 可中断等待。前台不是游戏窗口时 OCR/状态/菜单锚点都不匹配、不按键；mode 锚点会在 OCR 前后和点击前复核前台，失去前台的结果作废重试。
 - 根目录的 `空闲中.jpg`、`计时器.jpg` 等 OCR 素材未入库（如出现于工作树，`git status` 会显示为未跟踪，不要随文档提交）。
 
 ## 文档与设计资料

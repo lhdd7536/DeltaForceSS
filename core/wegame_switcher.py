@@ -9,6 +9,8 @@ import subprocess
 import os
 import random
 import ctypes
+import time
+from datetime import datetime
 import psutil
 import pyautogui
 pyautogui.FAILSAFE = False  # 自动化脚本中禁用角落保护，避免误触中断
@@ -29,6 +31,79 @@ _SwitchToThisWindow.argtypes = [ctypes.c_int, ctypes.c_bool]
 GAME_CLASS = 'UnrealWindow'
 GAME_TITLE = '三角洲行动  '
 WEGAME_EXE = 'wegame.exe'
+
+
+# ── 置前调试日志 ──────────────────────────────────────
+
+def _ts():
+    """日志时间戳（毫秒）"""
+    return datetime.now().strftime('%H:%M:%S.%f')[:-3]
+
+
+def _hwnd_hex(hwnd):
+    try:
+        return f'0x{int(hwnd):X}'
+    except (TypeError, ValueError):
+        return str(hwnd)
+
+
+def _window_flags(hwnd):
+    """返回 (visible, iconic)；获取失败返回 (None, None)"""
+    try:
+        return bool(win32gui.IsWindowVisible(hwnd)), bool(win32gui.IsIconic(hwnd))
+    except Exception:
+        return None, None
+
+
+def _describe_window(hwnd):
+    """日志用窗口描述：hwnd/pid/进程/类名/标题/visible/iconic/topmost。"""
+    if not hwnd:
+        return '<无窗口>'
+    try:
+        if not win32gui.IsWindow(hwnd):
+            return f'hwnd={_hwnd_hex(hwnd)} <窗口不存在>'
+    except Exception:
+        return f'hwnd={_hwnd_hex(hwnd)} <状态获取失败>'
+    parts = [f'hwnd={_hwnd_hex(hwnd)}']
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        pname = '?'
+        try:
+            pname = psutil.Process(pid).name()
+        except Exception:
+            pass
+        parts.append(f'pid={pid} {pname}')
+    except Exception:
+        pass
+    try:
+        parts.append(f'class={win32gui.GetClassName(hwnd)}')
+    except Exception:
+        pass
+    try:
+        parts.append(f'title="{win32gui.GetWindowText(hwnd)}"')
+    except Exception:
+        pass
+    try:
+        parts.append(f'visible={bool(win32gui.IsWindowVisible(hwnd))} '
+                     f'iconic={bool(win32gui.IsIconic(hwnd))}')
+    except Exception:
+        pass
+    try:
+        topmost = bool(win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+                       & win32con.WS_EX_TOPMOST)
+        parts.append(f'topmost={topmost}')
+    except Exception:
+        pass
+    return ' '.join(parts)
+
+
+def _describe_foreground():
+    """当前前台窗口的描述"""
+    try:
+        fg_hwnd = win32gui.GetForegroundWindow()
+    except Exception:
+        return '<前台获取失败>'
+    return _describe_window(fg_hwnd) if fg_hwnd else '<无前台窗口>'
 
 
 # ── 坐标缩放 ──────────────────────────────────────────
@@ -98,8 +173,14 @@ def find_window(class_name, title, timeout=0):
 
 def restore_window(hwnd):
     """恢复并前置窗口（使用 SwitchToThisWindow 绕过前台窗口权限限制）"""
+    visible_before, iconic_before = _window_flags(hwnd)
     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    visible_after, iconic_after = _window_flags(hwnd)
     _SwitchToThisWindow(hwnd, True)
+    print(f'[置前 {_ts()}] restore hwnd={_hwnd_hex(hwnd)} '
+          f'ShowWindow(SW_RESTORE): iconic {iconic_before}->{iconic_after} '
+          f'visible {visible_before}->{visible_after}；'
+          f'SwitchToThisWindow 后立即前台={_describe_foreground()}')
 
 
 def bring_to_foreground(hwnd):
@@ -120,23 +201,30 @@ def bring_to_foreground(hwnd):
             return fg_pid == target_pid
         return False
 
+    started = time.monotonic()
+    print(f'[置前 {_ts()}] 开始 target={_describe_window(hwnd)} | '
+          f'当前前台={_describe_foreground()}')
+
     # 第一次尝试
     restore_window(hwnd)
     jitter_sleep(1)
     if _check():
+        print(f'[置前 {_ts()}] 第 1 次成功 耗时={time.monotonic() - started:.2f}s '
+              f'当前前台={_describe_foreground()}')
         return True
 
-    fg_title = '<无前台窗口>'
-    if fg_hwnd := win32gui.GetForegroundWindow():
-        fg_title = win32gui.GetWindowText(fg_hwnd)
-    print(f'[wegame] 置前失败，当前前台: "{fg_title}"，杀 GameInputSvc.exe...')
+    print(f'[置前 {_ts()}] 第 1 次失败 耗时={time.monotonic() - started:.2f}s '
+          f'当前前台={_describe_foreground()}，杀 GameInputSvc.exe...')
 
     # 杀 GameInputSvc 后重试
     _hide_cmd('taskkill /f /im GameInputSvc.exe >nul 2>&1')
     jitter_sleep(1)
     restore_window(hwnd)
     jitter_sleep(1)
-    return _check()
+    ok = _check()
+    print(f'[置前 {_ts()}] 第 2 次{"成功" if ok else "失败"} '
+          f'耗时={time.monotonic() - started:.2f}s 当前前台={_describe_foreground()}')
+    return ok
 
 
 def is_window_exist(class_name, title):
@@ -330,11 +418,16 @@ def click_game_mode(pos):
     jitter_sleep(1)
 
 
+def press_space():
+    """步骤 7：按一次空格（关闭活动弹窗时由上层状态机逐次调用）"""
+    keyboard.send('space')
+    jitter_sleep(0.5)
+
+
 def press_space_x3():
-    """步骤 7：按 3 次空格跳过开场动画/弹窗"""
+    """按 3 次空格（保留原函数供兼容；登录流程已改为状态机按需单次按）"""
     for _ in range(3):
-        keyboard.send('space')
-        jitter_sleep(0.5)
+        press_space()
 
 
 def press_tab():

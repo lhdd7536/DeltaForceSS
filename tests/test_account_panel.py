@@ -1,6 +1,9 @@
 """账号面板完成时间解析测试（纯逻辑，不需要 Tk 窗口）"""
+from types import SimpleNamespace
+
 import pytest
 
+from gui import account_panel as ap
 from gui.account_panel import parse_end_time
 
 
@@ -24,3 +27,235 @@ def test_parse_end_time_invalid(raw):
     value, err = parse_end_time(raw)
     assert value is None
     assert err
+
+
+def _make_login_panel(monkeypatch, events, state_plan=('lobby',)):
+    """为 _login_and_navigate 构造假的窗口/锚点环境，避免真实截屏和输入。"""
+    monkeypatch.setattr(ap, 'jitter_sleep', lambda seconds: None)
+
+    def fake_snapshot(label, **kwargs):
+        events.append(('capture', label, kwargs))
+        return None
+
+    monkeypatch.setattr(ap.debug_capture, 'snapshot', fake_snapshot)
+
+    def record(name, result=True):
+        def action(*args, **kwargs):
+            events.append(('action', name, args))
+            return result
+        return action
+
+    fake_switcher = SimpleNamespace(
+        GAME_CLASS='UnrealWindow', GAME_TITLE='三角洲行动  ',
+        click_account_management=record('click_account_management'),
+        click_account=record('click_account'),
+        scroll_then_click=record('scroll_then_click'),
+        click_login=record('click_login'),
+        click_game_app=record('click_game_app'),
+        click_launch_btn=record('click_launch_btn'),
+        find_window=record('find_window', 123),
+        bring_to_foreground=record('bring_to_foreground'),
+        click_game_mode=record('click_game_mode'),
+        press_space=record('press_space'),
+        press_space_x3=record('press_space_x3'),
+        press_tab=record('press_tab'),
+        click_dash_entry=record('click_dash_entry'),
+    )
+    monkeypatch.setattr(ap, 'wegame_switcher', fake_switcher)
+    # 假的 find_window 返回 123；置前/状态/菜单锚点都要求它在前台。
+    monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: 123)
+    monkeypatch.setattr(ap.win32gui, 'GetWindowText', lambda hwnd: '')
+    monkeypatch.setattr(ap.win32process, 'GetWindowThreadProcessId', lambda hwnd: (0, 0))
+    monkeypatch.setattr(ap.psutil, 'Process',
+                        lambda pid: SimpleNamespace(name=lambda: 'explorer.exe'))
+
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    panel._wait_check = lambda seconds: (events.append(('wait', seconds)), False)[1]
+
+    anchor_module = ap.anchors
+
+    def ok(name, bbox=None, center=None, score=1.0):
+        return anchor_module.AnchorResult(name, True, score, f'{name} 命中', bbox, center)
+
+    monkeypatch.setattr(anchor_module, 'check_login_button',
+                        lambda: ok('login_button', (859, 687, 202, 36), (960, 705)))
+    monkeypatch.setattr(anchor_module, 'check_account_list_open',
+                        lambda: ok('account_list_open', (852, 607, 216, 105)))
+    monkeypatch.setattr(anchor_module, 'check_login_ready',
+                        lambda: ok('login_ready', (859, 687, 202, 36), (960, 705)))
+    monkeypatch.setattr(anchor_module, 'check_game_app_tile',
+                        lambda: ok('game_app_tile', (171, 332, 166, 57), (254, 360)))
+    monkeypatch.setattr(anchor_module, 'check_launch_button',
+                        lambda: ok('launch_button', (1409, 893, 260, 50), (1539, 918)))
+    monkeypatch.setattr(anchor_module, 'check_mode_label',
+                        lambda: ok('mode_label', (175, 978, 86, 29), (218, 992), score=100.0))
+    monkeypatch.setattr(anchor_module, 'check_topnav_teqinchu',
+                        lambda: ok('topnav_teqinchu', (800, 34, 90, 45), (845, 56)))
+
+    state_plan = list(state_plan)
+    state_calls = []
+
+    def fake_game_state():
+        index = len(state_calls)
+        state_calls.append(1)
+        state = state_plan[min(index, len(state_plan) - 1)]
+        if state == 'lobby':
+            return anchor_module.GameStateResult('lobby', 1.0, 0.2, 'fake: lobby')
+        if state == 'popup':
+            return anchor_module.GameStateResult('popup', 0.1, 1.0, 'fake: popup')
+        return anchor_module.GameStateResult('unknown', 0.1, 0.1, 'fake: unknown')
+
+    monkeypatch.setattr(anchor_module, 'detect_game_state', fake_game_state)
+
+    account = {'name': '测试账号', 'click_pos': [400, 300], 'scroll_before_click': 0}
+    wg_cfg = {
+        'switch_account_btn_pos': [10, 10], 'login_btn_pos': [20, 20],
+        'game_app_pos': [30, 30], 'launch_btn_pos': [40, 40],
+        'mode_btn_pos': [999, 999], 'dash_entry_pos': [60, 60],
+        'wait_before_app': 1, 'wait_game_launch': 2, 'wait_before_space': 1,
+    }
+    return panel, account, wg_cfg
+
+
+@pytest.mark.parametrize('skip_step9', [False, True])
+def test_login_capture_checkpoints_before_actions(monkeypatch, skip_step9):
+    """登录链只抓关键点：8 个“动作前”点，且都在对应动作之前；不抓制造/补货内部。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    assert panel._login_and_navigate(account, wg_cfg, skip_step9=skip_step9) is True
+
+    expected_labels = [
+        'login_00_start',
+        'login_02_before_click_account',
+        'login_03_before_click_login',
+        'login_04_before_click_app',
+        'login_05_before_click_launch',
+        'login_06_before_click_mode',
+        'login_07_before_tab',
+        'login_08_before_step9',
+    ]
+    captures = [e for e in events if e[0] == 'capture']
+    assert [e[1] for e in captures] == expected_labels
+    for event in captures:
+        assert event[2]['phase'] == 'before'
+        assert event[2]['extra'] == {'account': '测试账号', 'skip_step9': skip_step9}
+
+    expected_actions = [
+        'click_account_management', 'click_account', 'click_login',
+        'click_game_app', 'click_launch_btn', 'find_window', 'bring_to_foreground',
+        'click_game_mode', 'click_game_mode', 'press_tab',
+    ]
+    if not skip_step9:
+        expected_actions.append('click_dash_entry')
+    assert [e[1] for e in events if e[0] == 'action'] == expected_actions
+
+    expected_next = {
+        'login_00_start': 'click_account_management',
+        'login_02_before_click_account': 'click_account',
+        'login_03_before_click_login': 'click_login',
+        'login_04_before_click_app': 'click_game_app',
+        'login_05_before_click_launch': 'click_launch_btn',
+        'login_06_before_click_mode': 'click_game_mode',
+        'login_07_before_tab': 'press_tab',
+        'login_08_before_step9': None if skip_step9 else 'click_dash_entry',
+    }
+    for index, event in enumerate(events):
+        if event[0] != 'capture':
+            continue
+        following = next((e[1] for e in events[index + 1:] if e[0] == 'action'), None)
+        assert following == expected_next[event[1]]
+
+    # 步骤6 的点击必须用 OCR 返回的动态中心，而不是旧的固定 mode_btn_pos。
+    mode_calls = [e[2] for e in events if e[0] == 'action' and e[1] == 'click_game_mode']
+    assert mode_calls == [((218, 992),), ((218, 992),)]
+
+
+def test_login_popup_state_pressed_space_once_then_lobby(monkeypatch, capsys):
+    """login_07 的弹窗状态：先按一次空格，等大厅确认后再 Tab。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(
+        monkeypatch, events, state_plan=('popup', 'lobby'))
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    actions = [e[1] for e in events if e[0] == 'action']
+    assert actions.count('press_space') == 1
+    assert 'press_space_x3' not in actions
+    assert actions.index('press_space') < actions.index('press_tab')
+    labels = [e[1] for e in events if e[0] == 'capture']
+    assert 'login_07_before_tab' in labels
+    out = capsys.readouterr().out
+    assert '检测到活动弹窗' in out
+    assert '大厅已就绪' in out
+
+
+def test_wait_for_anchor_timeout_returns_none_and_captures(monkeypatch, capsys):
+    """锚点超时要返回 None、打印分数并调用 timeout 调试捕获。"""
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    clock = [0.0]
+    monkeypatch.setattr(ap.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(ap, 'jitter_sleep',
+                        lambda seconds: clock.__setitem__(0, clock[0] + 1.0))
+    snapshots = []
+    monkeypatch.setattr(ap.debug_capture, 'snapshot',
+                        lambda label, **kwargs: snapshots.append((label, kwargs)))
+    calls = []
+
+    def check():
+        calls.append(1)
+        return ap.anchors.AnchorResult('test_anchor', False, 0.123, 'score=0.123 < 0.88')
+
+    assert panel._wait_for_anchor('测试账号', '测试锚点', 1.0, check) is None
+    assert len(calls) == 2
+    assert snapshots and snapshots[0][0] == 'anchor_timeout'
+    assert snapshots[0][1]['phase'] == 'timeout'
+    out = capsys.readouterr().out
+    assert '超时「测试锚点」' in out
+    assert 'score=0.123' in out
+
+
+def test_game_state_check_is_skipped_when_game_is_not_foreground(monkeypatch):
+    """前台不是游戏窗口时不能做大厅/弹窗判定，更不能据此发送空格或 Tab。"""
+    panel = object.__new__(ap.AccountPanel)
+    panel._game_is_foreground = lambda hwnd: False
+    panel._foreground_description = lambda: 'WeGame (browser.exe)'
+    called = []
+    monkeypatch.setattr(ap.anchors, 'detect_game_state',
+                        lambda: called.append(1))
+    state = panel._detect_game_state_for(123)
+    assert state.state == 'unknown'
+    assert '前台不是游戏窗口' in state.detail
+    assert called == []
+
+
+def test_foreground_stolen_during_ocr_discards_click_and_retries(monkeypatch, capsys):
+    """OCR 完成后若前台已被切走，本次命中必须作废、重新置前并重新 OCR，不能点击。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    focus = {'hwnd': 123}
+    monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: focus['hwnd'])
+
+    def fake_bring(hwnd):
+        focus['hwnd'] = hwnd
+        return True
+
+    monkeypatch.setattr(ap.wegame_switcher, 'bring_to_foreground', fake_bring)
+    calls = {'n': 0}
+
+    def flaky_mode():
+        calls['n'] += 1
+        if calls['n'] == 1:
+            # 模拟 OCR 耗时期间 WeGame 把前台抢走
+            focus['hwnd'] = 999
+        return ap.anchors.AnchorResult(
+            'mode_label', True, 100.0, 'OCR 假命中', (175, 977, 86, 28), (218, 991))
+
+    monkeypatch.setattr(ap.anchors, 'check_mode_label', flaky_mode)
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    # 第一轮 OCR 命中被作废，没有产生点击；重新置前后第二轮才点击两次。
+    mode_calls = [e[2] for e in events if e[0] == 'action' and e[1] == 'click_game_mode']
+    assert mode_calls == [((218, 991),), ((218, 991),)]
+    assert calls['n'] == 2
+    out = capsys.readouterr().out
+    assert 'OCR 完成后前台已切换' in out
+    assert '尝试重新置前' in out

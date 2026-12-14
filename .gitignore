@@ -1,5 +1,7 @@
 IMG*.png
 log/
+# 独立调试截图捕获输出（core/debug_capture.py）
+/debug_capture/
 # 遗留 OCR 调试脚本（未纳入版本控制；tests/ 下 pytest 文件可正常跟踪）
 /scripts/test_ocr_qty*.py
 /scripts/test_scan_full.py

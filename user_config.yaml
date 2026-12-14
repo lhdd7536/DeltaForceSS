@@ -5,20 +5,22 @@
 
 tech:
 # 技术中心
-  - [骨架狙击枪托, -1]
+  - [全景红点瞄准镜, -1]
 work:
 # 工作台
-  - [5.45x39mm BS, -1]
+  - [4.6x30mm AP SX, -1]
 medical:
 # 制药台
-  - [精密头盔维修包, -1]
+  - [战地医疗箱, -1]
 armor:
 # 防具台
-  - [精英防弹背心, -1]
+  - [H09 防爆头盔, -1]
 auto_run_until_hour: 11
 TESSERACT_PATH: Tesseract-OCR\tesseract.exe
 hotkey: f8
 debug_mode: false
+# 独立调试截图捕获（默认关闭；与 debug_mode 无关，开启后写入 debug_capture/）
+debug_capture: true
 auto_replenish:
   enabled: true
   threshold: 3

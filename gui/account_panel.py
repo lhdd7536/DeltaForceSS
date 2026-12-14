@@ -30,6 +30,9 @@ PROJECT_ROOT = project_root()
 import pyautogui
 from core import wegame_switcher
 from core import replenishment
+from core import debug_capture
+from core import anchors
+from core import foreground_watch
 
 
 ACCOUNTS_FILE = os.path.join(PROJECT_ROOT, 'data', 'accounts.yaml')
@@ -722,15 +725,45 @@ class AccountPanel(ttk.Frame):
         self.btn_stop.config(state=tk.NORMAL if running else tk.DISABLED)
 
     def _login_and_navigate(self, account, wg_cfg, skip_step9=False):
-        """步骤 1-9：完整登录导航流程，成功后返回 True。skip_step9=True 时不点击特勤处（补货用）"""
+        """步骤 1-9：完整登录导航流程，成功后返回 True。skip_step9=True 时不点击特勤处（补货用）
+
+        登录链各等待点使用画面锚点轮询（core/anchors.py），不再“睡够固定秒数就动作”。
+        原有 wait_before_app / wait_before_space 只作为相应锚点等待时限的基准；
+        锚点超时直接返回 False，不继续执行后续点击。wait_game_launch 仍保留原来的
+        窗口轮询 + 等满总时长的行为，等满后再等 OCR 语义锚点。
+        """
         name = account.get('name', '未知')
+        foreground_watch.set_game_hwnd(None)
+        wait_before_app = max(1, int(wg_cfg.get('wait_before_app', 6)))
+        wait_space = max(1, int(wg_cfg.get('wait_before_space', 10)))
+        ui_anchor_timeout = max(5.0, float(wait_before_app) + 5.0)
+        game_anchor_timeout = max(20.0, float(wait_space) * 2.0)
+        menu_anchor_timeout = max(10.0, float(wait_space))
+
+        def _capture(label):
+            """登录链关键点捕获：等待结束后、动作前（只由 debug_capture 开关决定是否落盘）"""
+            debug_capture.snapshot(
+                label, phase='before',
+                extra={'account': name, 'skip_step9': skip_step9})
+
+        def _wait(label, timeout, check):
+            return self._wait_for_anchor(name, label, timeout, check)
+
+        # 步骤 0：等待 WeGame 登录界面的橙色“登录”按钮（刚启动/置前可能还在加载）
+        if not _wait('WeGame 登录按钮', ui_anchor_timeout, anchors.check_login_button):
+            return False
+
+        _capture('login_00_start')
 
         # 步骤 1：点击切换账号按钮（可选）
         switch_btn = wg_cfg.get('switch_account_btn_pos')
         if switch_btn:
             print(f'{name}: 步骤1 点击切换账号 {switch_btn}')
             wegame_switcher.click_account_management(switch_btn)
-            jitter_sleep(1)
+            if not _wait('账号下拉面板展开', ui_anchor_timeout, anchors.check_account_list_open):
+                return False
+
+        _capture('login_02_before_click_account')
 
         # 步骤 2：点击账号（scroll_before_click > 0 时先在同一位置向下滚动）
         click_pos = account.get('click_pos', [400, 300])
@@ -742,15 +775,19 @@ class AccountPanel(ttk.Frame):
             print(f'{name}: 步骤2 点击账号 {click_pos}')
             wegame_switcher.click_account(click_pos)
 
+        if not _wait('登录界面就绪（登录按钮可见、账号列表已收起）',
+                     ui_anchor_timeout, anchors.check_login_ready):
+            return False
+
+        _capture('login_03_before_click_login')
+
         # 步骤 3：点击登录按钮
         login_pos = wg_cfg.get('login_btn_pos', [960, 640])
         print(f'{name}: 步骤3 点击登录 {login_pos}')
         wegame_switcher.click_login(login_pos)
 
-        # 步骤 4：等待 → 点击三角洲行动应用
-        wait_before_app = int(wg_cfg.get('wait_before_app', 6))
-        print(f'{name}: 步骤4 等待 {wait_before_app} 秒后点击三角洲应用...')
-        if self._wait_check(wait_before_app):
+        # 步骤 4：等 WeGame 游戏入口出现 → 点击三角洲行动应用
+        if not _wait('WeGame 三角洲行动入口', ui_anchor_timeout, anchors.check_game_app_tile):
             return False
         # 以前台进程为依据：若 GameInputSvc 抢前台则杀进程
         try:
@@ -767,8 +804,14 @@ class AccountPanel(ttk.Frame):
         except Exception as e:
             print(f'{name}: 获取前台进程信息失败: {e}')
         jitter_sleep(0.5)
+        _capture('login_04_before_click_app')
         game_pos = wg_cfg.get('game_app_pos', [150, 400])
         wegame_switcher.click_game_app(game_pos)
+
+        if not _wait('WeGame 启动按钮', ui_anchor_timeout, anchors.check_launch_button):
+            return False
+
+        _capture('login_05_before_click_launch')
 
         # 步骤 5：点击启动按钮
         launch_pos = wg_cfg.get('launch_btn_pos', [960, 800])
@@ -798,6 +841,7 @@ class AccountPanel(ttk.Frame):
         if not hwnd:
             print(f'{name}: 游戏窗口未找到，跳过')
             return False
+        foreground_watch.set_game_hwnd(hwnd)
 
         # 等满 wait_launch 总时间，让游戏加载到主菜单
         remaining = wait_launch - int(time.time() - launch_start)
@@ -806,25 +850,80 @@ class AccountPanel(ttk.Frame):
             if self._wait_check(remaining):
                 return False
 
-        wegame_switcher.bring_to_foreground(hwnd)
-        jitter_sleep(1)
-        mode_pos = wg_cfg.get('mode_btn_pos', [511, 835])
-        wegame_switcher.click_game_mode(mode_pos)
-        jitter_sleep(1)
-        wegame_switcher.click_game_mode(mode_pos)
-        print(f'{name}: 步骤6 已双击烽火地带 {mode_pos}')
-
-        # 步骤 7：等待 → 按 3 次空格跳过动画
-        wait_space = int(wg_cfg.get('wait_before_space', 10))
-        print(f'{name}: 步骤7 等待 {wait_space} 秒后跳过动画...')
-        if self._wait_check(wait_space):
+        # 必须确认游戏窗口确实在前台。OCR 需 2–3 秒，期间 WeGame 的弹窗可能把前台
+        # 抢走；若直接使用 OCR 开始时的截图结果点击，就会点到 WeGame 页面。
+        if not self._ensure_game_foreground(name, hwnd, game_anchor_timeout):
             return False
-        wegame_switcher.press_space_x3()
 
-        # 步骤 8：按 Tab 键
-        print(f'{name}: 步骤8 按 Tab')
-        wegame_switcher.press_tab()
-        jitter_sleep(1)
+        def _check_mode_label():
+            if not self._game_is_foreground(hwnd):
+                print(f'{name}: [锚点] 等待模式期间游戏失去前台（当前：{self._foreground_description()}），'
+                      f'尝试重新置前')
+                if not wegame_switcher.bring_to_foreground(hwnd) or not self._game_is_foreground(hwnd):
+                    return anchors.AnchorResult(
+                        'mode_label', False, 0.0,
+                        f'前台不是游戏窗口，重新置前未成功（当前前台：{self._foreground_description()}）')
+            result = anchors.check_mode_label()
+            # OCR 耗时约 2–3 秒；这期间前台可能被 WeGame 的宣传弹窗抢走。
+            # 必须作废旧截图上的命中结果，否则会用过期坐标点击到 WeGame 页面。
+            if result.ok and not self._game_is_foreground(hwnd):
+                print(f'{name}: [锚点] OCR 完成后前台已切换为 {self._foreground_description()}，'
+                      f'本次“{result.detail}”作废')
+                return anchors.AnchorResult(
+                    'mode_label', False, 0.0,
+                    f'OCR 完成后前台已不是游戏窗口（当前：{self._foreground_description()}），结果作废')
+            return result
+
+        # 步骤 6：用 OCR 语义锚点在整屏找“烽火地带”，不依赖固定位置模板。
+        # OCR 结果在点击前还要再验前台；若被切走，丢弃本轮结果重新等待/OCR。
+        mode_pos = None
+        for mode_attempt in range(1, 4):
+            mode_anchor = _wait('烽火地带 OCR 标签（前台=游戏窗口）', game_anchor_timeout,
+                                _check_mode_label)
+            if mode_anchor is None:
+                return False
+            mode_pos = mode_anchor.center
+            if mode_pos is None:
+                print(f'{name}: [锚点] OCR 命中但没有可用坐标，步骤6失败')
+                return False
+            if not self._game_is_foreground(hwnd):
+                print(f'{name}: [锚点] OCR 命中后前台已切换（{self._foreground_description()}），'
+                      f'丢弃本次结果并重试（第 {mode_attempt}/3 次）')
+                mode_pos = None
+                continue
+            print(f'{name}: 步骤6 通过 OCR 锚点锁定烽火地带 {mode_pos}（bbox={mode_anchor.bbox}，'
+                  f'第 {mode_attempt} 次尝试）')
+            _capture('login_06_before_click_mode')
+            if not self._game_is_foreground(hwnd):
+                print(f'{name}: [锚点] 调试截图后前台已切换（{self._foreground_description()}），'
+                      f'不点击并重试（第 {mode_attempt}/3 次）')
+                mode_pos = None
+                continue
+            wegame_switcher.click_game_mode(mode_pos)
+            jitter_sleep(1)
+            if not self._game_is_foreground(hwnd):
+                print(f'{name}: [锚点] 第一次点击后前台已切换（{self._foreground_description()}），'
+                      f'跳过第二次点击，转入状态等待')
+                break
+            wegame_switcher.click_game_mode(mode_pos)
+            print(f'{name}: 步骤6 已双击烽火地带 {mode_pos}')
+            break
+        else:
+            print(f'{name}: [锚点] 步骤6 连续 3 次在点击前失去游戏前台，放弃该账号')
+            return False
+        if mode_pos is None:
+            return False
+
+        # 步骤 7：等模式切换后的状态（大厅 HUD / 活动弹窗），弹窗出现时先按空格关闭
+        if not self._wait_for_game_lobby(name, game_anchor_timeout, hwnd=hwnd):
+            return False
+        _capture('login_07_before_tab')
+
+        # 步骤 8：按 Tab 打开主菜单，并等待“特勤处”顶部导航锚点
+        if not self._tab_and_wait_main_menu(name, menu_anchor_timeout, hwnd=hwnd):
+            return False
+
+        _capture('login_08_before_step9')
 
         # 步骤 9：点击特勤处（补货时跳过，由 replenishment 流程自行导航）
         if not skip_step9:
@@ -844,6 +943,241 @@ class AccountPanel(ttk.Frame):
                 return True
             jitter_sleep(interval)
             elapsed += interval
+        return False
+
+    def _game_is_foreground(self, hwnd):
+        """当前前台是否为目标游戏窗口（同 hwnd 或同 PID；与 bring_to_foreground 判定一致）。"""
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+            if not fg_hwnd:
+                return False
+            if fg_hwnd == hwnd:
+                return True
+            _, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+            _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
+            return bool(fg_pid) and fg_pid == target_pid
+        except Exception:
+            return False
+
+    def _foreground_description(self):
+        """前台窗口的调试描述：hwnd/pid/进程/类名/标题/visible/iconic。"""
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+            if not fg_hwnd:
+                return '<无前台窗口>'
+            _, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
+            try:
+                fg_title = win32gui.GetWindowText(fg_hwnd)
+            except Exception:
+                fg_title = ''
+            try:
+                fg_class = win32gui.GetClassName(fg_hwnd)
+            except Exception:
+                fg_class = '?'
+            try:
+                fg_visible = bool(win32gui.IsWindowVisible(fg_hwnd))
+                fg_iconic = bool(win32gui.IsIconic(fg_hwnd))
+            except Exception:
+                fg_visible = None
+                fg_iconic = None
+            try:
+                fg_name = psutil.Process(fg_pid).name()
+            except Exception:
+                fg_name = '?'
+            return (f'hwnd=0x{int(fg_hwnd):X} PID={fg_pid} {fg_name} - "{fg_title}" '
+                    f'class={fg_class} visible={fg_visible} iconic={fg_iconic}')
+        except Exception as exc:
+            return f'<获取失败: {exc}>'
+
+    def _target_window_state(self, hwnd):
+        """目标游戏窗口的 visible/iconic 状态（置前日志用）。"""
+        try:
+            visible = bool(win32gui.IsWindowVisible(hwnd))
+            iconic = bool(win32gui.IsIconic(hwnd))
+            return f'hwnd=0x{int(hwnd):X} visible={visible} iconic={iconic}'
+        except Exception as exc:
+            return f'hwnd={hwnd} <状态获取失败: {exc}>'
+
+    def _ensure_game_foreground(self, name, hwnd, timeout):
+        """反复尝试把游戏窗口置前并验证；失败/超时返回 False，不执行 OCR。"""
+        started = time.monotonic()
+        attempts = 0
+        print(f'{name}: [锚点] 等待游戏窗口保持前台（超时 {timeout:.1f}s）')
+        while True:
+            if self._user_stop:
+                print(f'{name}: [锚点] 用户停止，放弃置前游戏窗口')
+                return False
+            attempts += 1
+            print(f'{name}: [锚点] 第 {attempts} 次置前开始：'
+                  f'调用前前台={self._foreground_description()}；'
+                  f'目标 {self._target_window_state(hwnd)}')
+            ok = wegame_switcher.bring_to_foreground(hwnd)
+            is_fg = self._game_is_foreground(hwnd)
+            elapsed = time.monotonic() - started
+            after = self._foreground_description()
+            print(f'{name}: [锚点] 第 {attempts} 次置前结束：'
+                  f'bring_ok={ok} 前台是游戏={is_fg} 已耗时 {elapsed:.2f}s；'
+                  f'调用后前台={after}')
+            if ok and is_fg:
+                print(f'{name}: [锚点] 游戏窗口已置前：第 {attempts} 次、耗时 {elapsed:.2f}s')
+                return True
+            print(f'{name}: [锚点] 第 {attempts} 次置前失败/前台校验未通过'
+                  f'（已等 {elapsed:.1f}s）；当前前台：{after}')
+            if elapsed >= timeout:
+                print(f'{name}: [锚点] 游戏窗口置前超时（{timeout:.1f}s），'
+                      f'不做 OCR、不点击模式')
+                debug_capture.snapshot(
+                    'anchor_timeout', phase='timeout',
+                    extra={'account': name, 'anchor': 'game_foreground',
+                           'elapsed': round(elapsed, 2), 'attempts': attempts,
+                           'foreground': after})
+                return False
+            jitter_sleep(1)
+
+    def _detect_game_state_for(self, hwnd):
+        """只在游戏窗口为前台时做大厅/弹窗判定；否则返回 unknown，避免误读其他窗口。"""
+        if hwnd is not None and not self._game_is_foreground(hwnd):
+            return anchors.GameStateResult(
+                'unknown', 0.0, 0.0,
+                f'前台不是游戏窗口，跳过状态判定（当前前台：{self._foreground_description()}）')
+        try:
+            return anchors.detect_game_state()
+        except Exception as exc:
+            return anchors.GameStateResult('unknown', 0.0, 0.0, f'检测异常: {exc}')
+
+    def _wait_for_anchor(self, name, label, timeout, check):
+        """轮询画面锚点直到命中 / 超时 / 用户停止；返回 AnchorResult 或 None。
+
+        check 为无参可调用对象，每次调用会重新抓屏并返回 AnchorResult。
+        每次尝试都会输出简短的 score / 原因，失败尝试最多每 2 秒打印一次；
+        超时只返回 None（并保存一张 timeout 调试截图），由调用方决定失败退出。
+        """
+        started = time.monotonic()
+        last_log_time = 0.0
+        attempts = 0
+        print(f'{name}: [锚点] 开始等待「{label}」（超时 {timeout:.1f}s）')
+        while True:
+            if self._user_stop:
+                print(f'{name}: [锚点] 用户停止，放弃等待「{label}」')
+                return None
+            attempts += 1
+            try:
+                result = check()
+            except Exception as exc:
+                result = anchors.AnchorResult(label, False, 0.0, f'检测异常: {exc}')
+            now = time.monotonic()
+            elapsed = now - started
+            if result.ok:
+                print(f'{name}: [锚点] 命中「{label}」：第 {attempts} 次、耗时 {elapsed:.2f}s；'
+                      f'{result.detail}')
+                return result
+            if elapsed >= timeout:
+                print(f'{name}: [锚点] 超时「{label}」：{timeout:.1f}s、尝试 {attempts} 次；'
+                      f'最后结果：{result.detail}')
+                debug_capture.snapshot(
+                    'anchor_timeout', phase='timeout',
+                    extra={'account': name, 'anchor': label,
+                           'elapsed': round(elapsed, 2), 'detail': result.detail})
+                return None
+            if attempts == 1 or now - last_log_time >= 2.0:
+                print(f'{name}: [锚点] 等待「{label}」未命中（已等 {elapsed:.1f}s，'
+                      f'第 {attempts} 次）：{result.detail}')
+                last_log_time = now
+            jitter_sleep(0.5)
+
+    def _wait_for_game_lobby(self, name, timeout, hwnd=None, max_popup_presses=3):
+        """双击模式后轮询状态：大厅 HUD 或活动弹窗。
+
+        - 大厅：要求连续两次判定为 lobby 才返回 True；
+        - 弹窗：每识别到一次按一次空格（最多 max_popup_presses 次），然后继续等大厅；
+        - unknown：继续轮询；到 timeout 仍未确认大厅则返回 False（不继续后续动作）。
+        """
+        started = time.monotonic()
+        last_log_time = 0.0
+        last_foreground_attempt = 0.0
+        lobby_streak = 0
+        presses = 0
+        print(f'{name}: [锚点] 开始等待模式切换后的状态（大厅 HUD 或活动弹窗，'
+              f'超时 {timeout:.1f}s，最多空格 {max_popup_presses} 次）')
+        while True:
+            if self._user_stop:
+                print(f'{name}: [锚点] 用户停止，放弃等待大厅')
+                return False
+            now = time.monotonic()
+            if hwnd is not None and not self._game_is_foreground(hwnd):
+                state = anchors.GameStateResult(
+                    'unknown', 0.0, 0.0,
+                    f'前台不是游戏窗口，暂停状态判定（当前前台：{self._foreground_description()}）')
+                if now - last_foreground_attempt >= 1.0:
+                    last_foreground_attempt = now
+                    print(f'{name}: [锚点] 等待大厅期间前台不是游戏窗口，尝试重新置前：'
+                          f'{self._foreground_description()}')
+                    wegame_switcher.bring_to_foreground(hwnd)
+            else:
+                state = self._detect_game_state_for(hwnd)
+            now = time.monotonic()
+            elapsed = now - started
+            if state.state == 'lobby':
+                lobby_streak += 1
+                if lobby_streak >= 2:
+                    print(f'{name}: [锚点] 大厅已就绪（耗时 {elapsed:.2f}s）：{state.detail}')
+                    return True
+                print(f'{name}: [锚点] 大厅 HUD 首次命中，稍后复核：{state.detail}')
+                jitter_sleep(0.35)
+                continue
+            lobby_streak = 0
+            if state.state == 'popup' and presses < max_popup_presses:
+                presses += 1
+                print(f'{name}: [锚点] 检测到活动弹窗（已等 {elapsed:.2f}s）：{state.detail}；'
+                      f'按空格继续（第 {presses}/{max_popup_presses} 次）')
+                wegame_switcher.press_space()
+                last_log_time = time.monotonic()
+                continue
+            if elapsed >= timeout:
+                print(f'{name}: [锚点] 等待大厅超时（{timeout:.1f}s）：{state.detail}；'
+                      f'已按空格 {presses} 次')
+                debug_capture.snapshot(
+                    'anchor_timeout', phase='timeout',
+                    extra={'account': name, 'anchor': 'login_07_lobby_or_popup',
+                           'elapsed': round(elapsed, 2), 'state': state.state,
+                           'detail': state.detail, 'popup_presses': presses})
+                return False
+            if now - last_log_time >= 2.0:
+                print(f'{name}: [锚点] 尚未确认大厅（已等 {elapsed:.1f}s，'
+                      f'空格已按 {presses} 次）：{state.detail}')
+                last_log_time = now
+            jitter_sleep(0.5)
+
+    def _tab_and_wait_main_menu(self, name, timeout, hwnd=None, max_attempts=2):
+        """按 Tab 后用“特勤处”导航锚点确认主菜单；弹窗晚出现时关闭并重试。"""
+        def _check_menu():
+            if hwnd is not None and not self._game_is_foreground(hwnd):
+                return anchors.AnchorResult(
+                    'topnav_teqinchu', False, 0.0,
+                    f'前台不是游戏窗口，跳过菜单锚点（当前前台：{self._foreground_description()}）')
+            return anchors.check_topnav_teqinchu()
+
+        for attempt in range(1, max_attempts + 1):
+            print(f'{name}: 步骤8 按 Tab（第 {attempt}/{max_attempts} 次）')
+            wegame_switcher.press_tab()
+            result = self._wait_for_anchor(
+                name, '主菜单顶部“特勤处”标签', timeout, _check_menu)
+            if result is not None:
+                return True
+            if self._user_stop:
+                return False
+            state = self._detect_game_state_for(hwnd)
+            print(f'{name}: [锚点] Tab 后未确认主菜单，当前状态={state.state}：{state.detail}')
+            if attempt >= max_attempts:
+                break
+            if state.state == 'popup':
+                if not self._wait_for_game_lobby(name, max(timeout * 2.0, 20.0), hwnd=hwnd):
+                    return False
+            elif state.state == 'lobby':
+                continue  # Tab 可能未生效；状态仍是大厅，重试一次
+            else:
+                return False
+        print(f'{name}: [锚点] Tab 后仍未确认主菜单，步骤8失败')
         return False
 
     def _poll_next_cycle(self):
@@ -873,6 +1207,20 @@ class AccountPanel(ttk.Frame):
         event.wait()
         return result[0]
 
+    def _start_foreground_watch(self):
+        """开启前台切换事件记录（与 debug_capture 同开关，失败不影响流程）。"""
+        try:
+            foreground_watch.start()
+        except Exception as exc:
+            print(f'[前台监听] 启动失败: {exc}')
+
+    def _stop_foreground_watch(self):
+        """停止前台切换事件记录（未启动时静默）。"""
+        try:
+            foreground_watch.stop()
+        except Exception as exc:
+            print(f'[前台监听] 停止失败: {exc}')
+
     def _run_one_cycle(self):
         """在工作线程中运行一轮多账号制造，遍历所有已启用账号后结束"""
         try:
@@ -885,6 +1233,7 @@ class AccountPanel(ttk.Frame):
                 return
 
             self._cycle_has_failure = False
+            self._start_foreground_watch()
 
             for account in accounts:
                 if self._user_stop:
@@ -1014,6 +1363,7 @@ class AccountPanel(ttk.Frame):
             print(f'[多账号] 调度异常: {e}')
             self._cycle_has_failure = True
         finally:
+            self._stop_foreground_watch()
             # 预约模式下：有账号失败则自动重试（最多 _max_retries 次）
             if (self._cycle_has_failure and self._is_monitoring and self.loop_var.get()
                     and not self._user_stop):
@@ -1058,6 +1408,8 @@ class AccountPanel(ttk.Frame):
             if not accounts:
                 print('[补货] 没有已启用的账号')
                 return
+
+            self._start_foreground_watch()
 
             # 读取阈值和补货量
             threshold = int(self._replenish_threshold_var.get())
@@ -1124,6 +1476,7 @@ class AccountPanel(ttk.Frame):
         except Exception as e:
             print(f'[补货] 异常: {e}')
         finally:
+            self._stop_foreground_watch()
             self.after(0, self._on_scheduler_stopped)
 
     def _exit_game(self, exit_method):

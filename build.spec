@@ -26,6 +26,7 @@ a = Analysis(
         (os.path.join(PROJECT_ROOT, 'config.yaml'), '.'),
         (os.path.join(PROJECT_ROOT, 'user_config.yaml'), '.'),
         (os.path.join(PROJECT_ROOT, 'data'), 'data'),
+        (os.path.join(PROJECT_ROOT, 'assets', 'anchors'), 'assets/anchors'),
         (os.path.join(PROJECT_ROOT, 'dist', 'Tesseract-OCR'), 'Tesseract-OCR'),
         (TCL_LIB, '_tcl_data'),
         (TK_LIB, '_tk_data'),

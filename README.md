@@ -108,6 +108,7 @@ armor:
 | `auto_run_until_hour` | **仅多账号“循环执行”预约监控生效**：当前小时 **≤** 该值时到点自动执行、不弹窗；否则弹窗确认。仓库默认 `11` → 00:00–11:59 自动；设 `23` → 全天自动；设 `0` → 仅 00:00–00:59 自动，01:00 起弹窗。缺失时程序回退为 `10`。单账号模式、手动“启动全部”、补货均不受此值影响 |
 | `TESSERACT_PATH` | OCR 路径。解析顺序：配置值（原样判断，相对路径按当前工作目录）→ 程序根 `dist/Tesseract-OCR/tesseract.exe` → 程序根 `Tesseract-OCR/tesseract.exe`。EXE 发布版通常命中 EXE 同级的 `Tesseract-OCR`。**仅使用补货（本进程未加载过制造配置）时补货模块不读取此项**，只按后两档定位；一旦本进程跑过制造并加载配置，全局 Tesseract 命令会被配置值覆盖，之后的补货 OCR 也会沿用该值 |
 | `debug_mode` | 默认 `false`。开启后每轮 `dash_page` 开始会清空并重建 `log/`，并保存各类识别截图。GUI 勾选只写回本文件；该值在首次加载制造配置时读取一次（见“注意事项”） |
+| `debug_capture` | 默认 `false`。独立调试截图捕获开关，与 `debug_mode` 无关，改后即时生效（环境变量 `DF_DEBUG_CAPTURE=1/0` 优先）。开启后向 `debug_capture/<时间>_<pid>/` 保存全屏 PNG与 `manifest.jsonl`，同一开关还启停前台切换事件监听 `foreground_events.jsonl`（`core/foreground_watch.py`），均不写 `log/`；已接入多账号登录链 8 个“动作前”关键点（含补货轮共用的登录段），补货内部、制造与其他流程未接入，无逐秒 tick；详见 `core/debug_capture.py` |
 | `hotkey` | 全局快捷键，默认 `f8`；仅在 GUI 启动时读取，修改后需重启 |
 | `auto_replenish` | `enabled` / `threshold` / `quantity`，见“每日自动补货” |
 
@@ -126,6 +127,8 @@ armor:
 4. 点击“▶ 启动全部”开始一轮自动轮转（会取消正在等待的“循环执行”，并启动 2:00 补货看门狗）
 5. 等本轮结束后，勾选“循环执行”启动预约监控：按各启用账号 `estimated_end` 的最晚值 + 1 分钟安排下一轮；没有有效完成时间时按“循环间隔(秒)”（默认 28800）等待；到点后若当前小时 ≤ `auto_run_until_hour` 自动执行，否则弹窗确认
 6. 示例配置有 5 个账号、默认启用前 4 个；第 4/5 个账号通过“向下滚轮次数”（1/2）登录
+
+> **登录链锚点**：登录导航的关键等待已改为画面锚点（登录按钮、账号下拉面板、WeGame 入口/启动按钮、OCR 语义锚点“烽火地带”、大厅 HUD 与活动弹窗双状态、主菜单“特勤处”）。锚点超时会记录日志并跳过该账号，不再继续点击。`wait_before_app`/`wait_before_space` 现在只作为锚点等待时限的基准，`mode_btn_pos` 不再用于步骤6；`wait_game_launch` 仍是窗口轮询并等满的总时长。
 
 > **“获取”坐标的分辨率限制**：WeGame/账号坐标以 1920×1080 为基准，运行时按屏幕宽度缩放；而“获取鼠标位置”记录的是当前鼠标的物理像素。在 2560×1440 / 3840×2160 下直接捕获的值会被再次缩放而偏离目标。请在 1920×1080 下采集，或手工换算成 1080p 基准值后填写。
 
@@ -173,7 +176,7 @@ D:/Anaconda3/envs/deltaforce/python.exe gui/app.py
 ```
 
 - CLI 调试：`D:/Anaconda3/envs/deltaforce/python.exe main.py`（仅单账号，无 GUI/多账号）。
-- 测试：`D:/Anaconda3/envs/deltaforce/python.exe -m pytest tests -q`（当前 3 个文件、33 个用例，校对时全部通过）。测试不启动游戏，但需要安装完整运行依赖；其中 `test_resolve_tesseract_missing_falls_back` 依赖本地存在 `dist/Tesseract-OCR/tesseract.exe`，干净 clone 需先准备 Tesseract。
+- 测试：`D:/Anaconda3/envs/deltaforce/python.exe -m pytest tests -q`（当前 5 个文件、51 个用例，2026-12-15 全部通过）。测试不启动游戏，但需要安装完整运行依赖；其中 `test_resolve_tesseract_missing_falls_back` 依赖本地存在 `dist/Tesseract-OCR/tesseract.exe`，干净 clone 需先准备 Tesseract。
 - 打包：`build.bat`（须从仓库根运行；要求已安装 PyInstaller、准备好 `dist/Tesseract-OCR/`，并硬编码本机 conda 路径）。详见 [打包设计](docs/superpowers/specs/2026-06-19-pyinstaller-packaging-design.md)。
 - 项目结构：`core/`（业务核心：automator/config_store/vision/ocr/wegame_switcher/replenishment/utils）、`gui/`（启动入口与界面）、`tests/`、`packaging/`、`docs/`；根目录的 `config.yaml`、`user_config.yaml`、`data/accounts.yaml` 为配置。`scripts/` 下如存在 OCR 脚本，是未纳入版本控制的早期实验。
 - 更详细的架构、配置字段、线程模型与已知实现限制见 [docs/architecture.md](docs/architecture.md)、[AGENTS.md](AGENTS.md) 及 [设计文档](docs/superpowers/specs/2026-07-13-replenishment-design.md)。
