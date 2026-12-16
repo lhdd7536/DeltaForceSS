@@ -155,3 +155,28 @@ def test_find_text_anchor_returns_none_when_no_candidate(monkeypatch):
     assert anchors.find_text_anchor(gray, verbose=False) is None
     # 1.0× 没找到候选，再试 1.5×；两次粗扫都没有结果。
     assert len(calls) == 2
+
+
+def test_find_text_anchor_skips_fragments_covered_by_confirmed_hit(monkeypatch):
+    """“烽火地带”被拆成多个粗扫碎片时，首个候选确认后其余碎片不再重复放大 OCR。"""
+    calls = []
+
+    def fake_image_to_data(image, lang=None, config=None, output_type=None):
+        calls.append(config)
+        if '--psm 11' in config:
+            return _ocr_data(['烽火', '地', '带'], [100, 146, 168], [200, 196, 196],
+                             [40, 21, 19], [20, 36, 36], [95, 93, 76])
+        if '--psm 6' in config:
+            return _ocr_data(
+                ['烽火', '地', '带'], [60, 156, 190], [76, 76, 76],
+                [90, 30, 30], [40, 40, 40], [95, 90, 90])
+        raise AssertionError(f'意外的 OCR 配置: {config}')
+
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data', fake_image_to_data)
+    hit = anchors.find_text_anchor(_base_frame(), verbose=False)
+
+    assert hit is not None
+    assert hit.text == '烽火地带'
+    assert hit.score == 100.0
+    assert len(calls) == 2
+    assert sum('--psm 6' in c for c in calls) == 1

@@ -5,6 +5,7 @@
 """
 
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 
@@ -25,7 +26,7 @@ from core.utils import calc_jitter, click_at
 from core.vision import screenshot, save_image, cropImage, match_list_items
 from core.ocr import (
     OCR_remain_time,
-    OCR_is_free,
+    OCR_is_free_with_text,
     OCR_item_name,
     OCR_price,
     best_match_item,
@@ -84,14 +85,22 @@ def craft(coordination, department=None):
 
 
 # Other function
+def _beep_async(freq, duration):
+    """后台线程蜂鸣，不阻塞主流程（winsound.Beep 是同步阻塞的）。"""
+    if not winsound:
+        return
+    try:
+        threading.Thread(target=winsound.Beep, args=(freq, duration), daemon=True).start()
+    except Exception as e:
+        print(f'[蜂鸣] 播放失败: {e}')
+
+
 def high_beep():
-    if winsound:
-        winsound.Beep(2000, 500)
+    _beep_async(2000, 500)
 
 
 def low_beep():
-    if winsound:
-        winsound.Beep(500, 500)
+    _beep_async(500, 500)
 
 
 def buy_material():
@@ -180,9 +189,7 @@ def department_status(dash_img, dep_coords, dep_name=''):
     x, y = dep_coords['free']
     w, h = dep_coords['free_size']
     center_img = cropImage(dash_img, (x, y, w, h))
-    is_free = OCR_is_free(center_img)
-    t_config = r'-l chi_sim'
-    free_text = pytesseract.image_to_string(center_img, config=t_config)
+    is_free, free_text = OCR_is_free_with_text(center_img)
     print(f'{prefix} [DEBUG department_status] 空闲检测区域 ({x},{y},{w},{h}) OCR: "{free_text.strip()}" → 匹配空闲中: {is_free}')
     if is_free:
         return -2
@@ -207,20 +214,31 @@ def department_status(dash_img, dep_coords, dep_name=''):
     return remain_time
 
 
-def is_main_page():
+def is_main_page(attempts=2, save_fail_shots=True, save_debug=True, verbose=True):
+    """OCR 校验当前是否为"技术中心"仪表盘。
+
+    attempts: OCR 次数（失败重试次数），默认 2 次（既有行为）。
+    save_fail_shots: 失败时是否保存 main_page_fail_* 截图；就绪轮询传 False，
+        避免每次探测都往 log/ 写两张 PNG。
+    save_debug: 是否允许 screenshot() 落盘调试图（debug 模式下高频轮询时传 False）。
+    verbose: 是否打印每次 OCR 的 DEBUG 行。
+    """
     region = cs.departments_coords['tech_dep_region']
     # 确保日志目录存在（debug_mode 关闭时也需要保存调试截图）
     os.makedirs(cs.OUTPUT_DIR, exist_ok=True)
-    for i in range(2):
-        image = screenshot('binary', 'main_page', region)
+    for i in range(attempts):
+        image = screenshot('binary', 'main_page', region, save_debug=save_debug)
         t_config = r'-l chi_sim --psm 7'
         text = pytesseract.image_to_string(image, config=t_config)
-        print(f'[DEBUG is_main_page] 尝试 {i+1}/2 — 区域: {region} — OCR 原始文本: "{text.strip()}"')
+        if verbose:
+            print(f'[DEBUG is_main_page] 尝试 {i+1}/{attempts} — 区域: {region} — OCR 原始文本: "{text.strip()}"')
         if '技术中心' in text:
             return True
+    if not save_fail_shots:
+        return False
     # 两次都失败：保存截图到 log 目录方便肉眼确认
     print(f'[DEBUG is_main_page] 检测失败！坐标区域 {region} 中未识别到"技术中心"')
-    print(f'[DEBUG is_main_page] 两次 OCR 结果均不含目标文字，请检查截图确认 UI 布局是否变化')
+    print(f'[DEBUG is_main_page] {attempts} 次 OCR 结果均不含目标文字，请检查截图确认 UI 布局是否变化')
     # 保存全屏截图
     full = screenshot('original', 'main_page_fail_full')
     save_image([(full, 'main_page_fail_full', None)])
@@ -234,7 +252,35 @@ def is_main_page():
     return False
 
 
-def dash_page():
+def _wait_for_dashboard(timeout=8.0, interval=0.45):
+    """轮询等待"技术中心"仪表盘就绪（取代固定的 6s 等待）。
+
+    命中立即返回 True，可提前数秒进入 dash_page；超时返回 False，由
+    dash_page() 走原有的失败路径（复检 2 次并保存失败截图）；收到停止信号返回 None。
+    """
+    started = time.monotonic()
+    first = True
+    while True:
+        if cs._global_stop_event is not None and cs._global_stop_event.is_set():
+            return None
+        if is_main_page(attempts=1, save_fail_shots=False, save_debug=False, verbose=first):
+            print(f'[初始化] 仪表盘已就绪（耗时 {time.monotonic() - started:.2f}s）')
+            return True
+        first = False
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            print(f'[初始化] 仪表盘在 {timeout:.1f}s 内未就绪，交由 dash_page 复检')
+            return False
+        if _interruptible_sleep(min(interval, timeout - elapsed)):
+            return None
+
+
+def dash_page(skip_main_page_check=False):
+    """检测并处理四个部门，返回剩余时间列表。
+
+    skip_main_page_check=True 表示调用方已确认仪表盘就绪（如 main() 的
+    _wait_for_dashboard 命中），跳过重复的 is_main_page() 校验。
+    """
     def get_remain_times(dash_img):
         status = []
         for dep, coords in cs.departments_coords['dash_page'].items():
@@ -244,7 +290,7 @@ def dash_page():
     if cs.debug_mode:
         cs.setup_output_directory(cs.OUTPUT_DIR)
 
-    if not is_main_page():
+    if not skip_main_page_check and not is_main_page():
         print(f'[DEBUG dash_page] is_main_page() 返回 False，将抛出 IncorrectPageError')
         print(f'[DEBUG dash_page] departments_coords[\'tech_dep_region\'] = {cs.departments_coords["tech_dep_region"]}')
         print(f'[DEBUG dash_page] 缩放因子 scale_factor = {cs.scale_factor}')
@@ -436,19 +482,23 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
     while stop_event is None or not stop_event.is_set():
         try:
             high_beep()
-            if _interruptible_sleep(1):
+            # 短暂稳定（首次探测前的窗口还原时间），替代原先固定 1s
+            if _interruptible_sleep(0.5):
                 print("用户手动停止")
                 return
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            if _interruptible_sleep(6):
-                print("用户手动停止")
-                return
 
             cs.set_screen_resolution()
             cs.departments_coords = {k: cs.scale_coords(v) for k, v in cs.config['departments_coords'].items()}
 
+            # 就绪即走：轮询“技术中心”仪表盘（超时 8s），命中后跳过 dash_page 的重复校验
+            ready = _wait_for_dashboard(8.0)
+            if ready is None:
+                print("用户手动停止")
+                return
+
             cs.update_wait_list()
-            remain_times = dash_page()
+            remain_times = dash_page(skip_main_page_check=bool(ready))
             cs.update_wait_list()
 
             # 报告状态

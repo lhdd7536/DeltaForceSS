@@ -729,8 +729,8 @@ class AccountPanel(ttk.Frame):
 
         登录链各等待点使用画面锚点轮询（core/anchors.py），不再“睡够固定秒数就动作”。
         原有 wait_before_app / wait_before_space 只作为相应锚点等待时限的基准；
-        锚点超时直接返回 False，不继续执行后续点击。wait_game_launch 仍保留原来的
-        窗口轮询 + 等满总时长的行为，等满后再等 OCR 语义锚点。
+        锚点超时直接返回 False，不继续执行后续点击。wait_game_launch 是窗口出现 +
+        窗口可见的最晚预算，不再强制睡满；窗口可见后立即轮询 OCR 语义锚点。
         """
         name = account.get('name', '未知')
         foreground_watch.set_game_hwnd(None)
@@ -819,21 +819,24 @@ class AccountPanel(ttk.Frame):
         wegame_switcher.click_launch_btn(launch_pos)
 
         # 步骤 6：等待游戏加载 → 点击烽火地带模式
-        # 分两阶段：① 轮询直到窗口出现 ② 继续等待剩余时间让游戏完全加载
+        # wait_game_launch 是窗口出现 + 窗口可见的最晚预算，不再强制睡满：
+        # ① 轮询直到窗口出现；② 只用 IsWindowVisible 等窗口显示（1s 轮询）；
+        # ③ 可见且确认前台后，立即开始 OCR 语义锚点轮询，命中即点击。
         wait_launch = int(wg_cfg.get('wait_game_launch', 80))
-        launch_start = time.time()
+        launch_start = time.monotonic()
+        load_deadline = launch_start + wait_launch + game_anchor_timeout
         print(f'{name}: 等待游戏加载（最长 {wait_launch} 秒）...')
         hwnd = None
-        while time.time() - launch_start < wait_launch:
+        while time.monotonic() - launch_start < wait_launch:
             if self._user_stop:
                 print(f'{name}: 用户停止')
                 return False
             hwnd = wegame_switcher.find_window(wegame_switcher.GAME_CLASS, wegame_switcher.GAME_TITLE)
             if hwnd:
-                elapsed = int(time.time() - launch_start)
-                print(f'{name}: 游戏窗口已出现（耗时 {elapsed} 秒），剩余等待游戏加载...')
+                elapsed = time.monotonic() - launch_start
+                print(f'{name}: 游戏窗口已出现（耗时 {elapsed:.1f} 秒），等待窗口可见...')
                 break
-            elapsed = int(time.time() - launch_start)
+            elapsed = int(time.monotonic() - launch_start)
             if elapsed > 0 and elapsed % 10 == 0:
                 print(f'{name}: 等待游戏启动 {elapsed}/{wait_launch} 秒...')
             jitter_sleep(1)
@@ -843,12 +846,24 @@ class AccountPanel(ttk.Frame):
             return False
         foreground_watch.set_game_hwnd(hwnd)
 
-        # 等满 wait_launch 总时间，让游戏加载到主菜单
-        remaining = wait_launch - int(time.time() - launch_start)
-        if remaining > 0:
-            print(f'{name}: 继续等待游戏加载（剩余 {remaining} 秒）...')
-            if self._wait_check(remaining):
+        # 就绪即走：窗口还不可见时只做廉价的 IsWindowVisible 轮询（1s），
+        # 不再用“睡满 wait_launch 配额”代替加载判断。
+        if not win32gui.IsWindowVisible(hwnd):
+            print(f'{name}: 游戏窗口尚不可见，1s 轮询等待显示...')
+        while not win32gui.IsWindowVisible(hwnd):
+            if self._user_stop:
+                print(f'{name}: 用户停止')
                 return False
+            if time.monotonic() >= load_deadline:
+                print(f'{name}: 等待游戏窗口可见超时（已等 '
+                      f'{time.monotonic() - launch_start:.1f}s）')
+                debug_capture.snapshot(
+                    'anchor_timeout', phase='timeout',
+                    extra={'account': name, 'anchor': 'game_window_visible'})
+                return False
+            jitter_sleep(1)
+        print(f'{name}: 游戏窗口已可见（耗时 {time.monotonic() - launch_start:.1f} 秒），'
+              f'开始检测“烽火地带”模式位置')
 
         # 必须确认游戏窗口确实在前台。OCR 需 2–3 秒，期间 WeGame 的弹窗可能把前台
         # 抢走；若直接使用 OCR 开始时的截图结果点击，就会点到 WeGame 页面。
@@ -863,7 +878,9 @@ class AccountPanel(ttk.Frame):
                     return anchors.AnchorResult(
                         'mode_label', False, 0.0,
                         f'前台不是游戏窗口，重新置前未成功（当前前台：{self._foreground_description()}）')
-            result = anchors.check_mode_label()
+            # 等待期间未命中很常见（加载中每轮都无候选），静默 OCR 细节，
+            # 由 _wait_for_anchor 按 10s 节流汇总打印“未命中”，命中时仍打印 result.detail。
+            result = anchors.check_mode_label(verbose=False)
             # OCR 耗时约 2–3 秒；这期间前台可能被 WeGame 的宣传弹窗抢走。
             # 必须作废旧截图上的命中结果，否则会用过期坐标点击到 WeGame 页面。
             if result.ok and not self._game_is_foreground(hwnd):
@@ -878,8 +895,15 @@ class AccountPanel(ttk.Frame):
         # OCR 结果在点击前还要再验前台；若被切走，丢弃本轮结果重新等待/OCR。
         mode_pos = None
         for mode_attempt in range(1, 4):
-            mode_anchor = _wait('烽火地带 OCR 标签（前台=游戏窗口）', game_anchor_timeout,
-                                _check_mode_label)
+            remaining = load_deadline - time.monotonic()
+            if remaining <= 0:
+                print(f'{name}: [锚点] 游戏加载/模式检测总超时 '
+                      f'（{wait_launch}s + {game_anchor_timeout:.0f}s）')
+                return False
+            # 加载画面未就绪时 OCR 每次会花 2–4s；失败后再等 1s 即可，不必每 0.5s 轮询。
+            mode_anchor = self._wait_for_anchor(
+                name, '烽火地带 OCR 标签（前台=游戏窗口）', remaining,
+                _check_mode_label, interval=1.0)
             if mode_anchor is None:
                 return False
             mode_pos = mode_anchor.center
@@ -899,14 +923,12 @@ class AccountPanel(ttk.Frame):
                       f'不点击并重试（第 {mode_attempt}/3 次）')
                 mode_pos = None
                 continue
+            # 只需点击一次“烽火地带”；之后直接进入大厅状态轮询（无需等待后再次点击）。
             wegame_switcher.click_game_mode(mode_pos)
-            jitter_sleep(1)
+            print(f'{name}: 步骤6 已点击烽火地带 {mode_pos}')
             if not self._game_is_foreground(hwnd):
-                print(f'{name}: [锚点] 第一次点击后前台已切换（{self._foreground_description()}），'
-                      f'跳过第二次点击，转入状态等待')
-                break
-            wegame_switcher.click_game_mode(mode_pos)
-            print(f'{name}: 步骤6 已双击烽火地带 {mode_pos}')
+                print(f'{name}: [锚点] 点击后前台已切换（{self._foreground_description()}），'
+                      f'转入状态等待')
             break
         else:
             print(f'{name}: [锚点] 步骤6 连续 3 次在点击前失去游戏前台，放弃该账号')
@@ -1001,6 +1023,9 @@ class AccountPanel(ttk.Frame):
     def _ensure_game_foreground(self, name, hwnd, timeout):
         """反复尝试把游戏窗口置前并验证；失败/超时返回 False，不执行 OCR。"""
         started = time.monotonic()
+        if self._game_is_foreground(hwnd):
+            print(f'{name}: [锚点] 游戏窗口已在前台，无需置前（耗时 0.00s）')
+            return True
         attempts = 0
         print(f'{name}: [锚点] 等待游戏窗口保持前台（超时 {timeout:.1f}s）')
         while True:
@@ -1045,12 +1070,13 @@ class AccountPanel(ttk.Frame):
         except Exception as exc:
             return anchors.GameStateResult('unknown', 0.0, 0.0, f'检测异常: {exc}')
 
-    def _wait_for_anchor(self, name, label, timeout, check):
+    def _wait_for_anchor(self, name, label, timeout, check, interval=0.5):
         """轮询画面锚点直到命中 / 超时 / 用户停止；返回 AnchorResult 或 None。
 
         check 为无参可调用对象，每次调用会重新抓屏并返回 AnchorResult。
-        每次尝试都会输出简短的 score / 原因，失败尝试最多每 2 秒打印一次；
-        超时只返回 None（并保存一张 timeout 调试截图），由调用方决定失败退出。
+        初次未命中与之后最多每 10 秒输出一次简短原因（命中/超时始终打印）；
+        interval 为未命中后的轮询间隔（秒，带 ±20% 抖动）；超时只返回 None
+        （并保存一张 timeout 调试截图），由调用方决定失败退出。
         """
         started = time.monotonic()
         last_log_time = 0.0
@@ -1079,14 +1105,14 @@ class AccountPanel(ttk.Frame):
                     extra={'account': name, 'anchor': label,
                            'elapsed': round(elapsed, 2), 'detail': result.detail})
                 return None
-            if attempts == 1 or now - last_log_time >= 2.0:
+            if attempts == 1 or now - last_log_time >= 10.0:
                 print(f'{name}: [锚点] 等待「{label}」未命中（已等 {elapsed:.1f}s，'
                       f'第 {attempts} 次）：{result.detail}')
                 last_log_time = now
-            jitter_sleep(0.5)
+            jitter_sleep(interval)
 
     def _wait_for_game_lobby(self, name, timeout, hwnd=None, max_popup_presses=3):
-        """双击模式后轮询状态：大厅 HUD 或活动弹窗。
+        """点击模式后轮询状态：大厅 HUD 或活动弹窗。
 
         - 大厅：要求连续两次判定为 lobby 才返回 True；
         - 弹窗：每识别到一次按一次空格（最多 max_popup_presses 次），然后继续等大厅；

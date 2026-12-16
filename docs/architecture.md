@@ -52,9 +52,10 @@ docs/                     架构、设计与归档文档
 
 1. 入口先把 `cs._global_stop_event = stop_event`；`win32gui.FindWindow('UnrealWindow', '三角洲行动  ')` **只在进入循环前执行一次**，循环内不重新查找/校验。
 2. 循环条件 `stop_event is None or not stop_event.is_set()`。每轮：
-   - `high_beep()` → 可中断休眠 1s → `ShowWindow(hwnd, SW_RESTORE)` → 可中断休眠 6s；
+   - `high_beep()`（在后台线程播放，不阻塞主流程）→ 可中断休眠 0.5s → `ShowWindow(hwnd, SW_RESTORE)`；
    - `set_screen_resolution()` 校验分辨率并计算 `scale_factor` → 将 `config['departments_coords']` 递归缩放写入 `cs.departments_coords`；
-   - `update_wait_list()` → `dash_page()` → 再次 `update_wait_list()`；
+   - `_wait_for_dashboard(8.0)`：**就绪即走**，每 0.45s 用 `is_main_page(attempts=1, save_fail_shots=False, save_debug=False)` 探测 `tech_dep_region`，命中“技术中心”立即继续（打印 `[初始化] 仪表盘已就绪（耗时 x.xxs）`）；8s 未命中打印未就绪并返回 `False`；收到停止信号返回 `None`，`main` 打印“用户手动停止”后返回。替换了原先固定的 6s 等待（正常 1~2s 即可进入检测）；
+   - `update_wait_list()` → `dash_page(skip_main_page_check=ready)`（轮询命中时跳过重复的 `is_main_page()` 校验；超时则由 `dash_page` 复检 2 次并保存失败截图）→ 再次 `update_wait_list()`；
    - 若有 `status_callback`，回调 `status_callback(remain_times, cs.wait_list)`；
    - `single_cycle=True`：打印并返回；否则再可中断休眠 3s；
    - `remain_time = (min(remain_times) if remain_times else 0) + 30`，打印倒计时，`low_beep()`，可中断休眠 `remain_time`。
@@ -67,16 +68,17 @@ docs/                     架构、设计与归档文档
    - `IncorrectPageError`：`low_beep()`、打印；`single_cycle` 直接返回；否则可中断休眠 30s 后重试（检测到停止则返回）。
    - 其他 `Exception`：`low_beep()`、打印；`single_cycle` 直接返回；`stop_event is not None` 时按上条回调后返回；CLI（`stop_event is None`）`input('程序异常, 按 *回车* 键退出')` 后返回。
 
-### 2.2 页面检测 `is_main_page()`
+### 2.2 页面检测 `is_main_page(attempts=2, save_fail_shots=True, save_debug=True, verbose=True)`
 
 - 进入即 `os.makedirs(cs.OUTPUT_DIR, exist_ok=True)`（与 debug 开关无关）。
-- 最多 2 次对 `tech_dep_region`（当前 `[194, 245, 90, 35]`）截图并 OCR：`--psm 7 -l chi_sim`，判断文本是否包含“技术中心”。两次之间无等待。
-- 两次都失败：无论 `debug_mode` 是否开启，都保存全屏 BGR 图 `*_main_page_fail_full.png` 与区域彩色图 `*_main_page_fail_region_{x},{y},{w},{h}.png` 到 `log/`（`cs.OUTPUT_DIR`），返回 `False`；`dash_page()` 随即抛出 `IncorrectPageError`。debug 开启时 `screenshot()` 还会额外落盘其 4 张调试图。
+- 最多 `attempts` 次（默认 2）对 `tech_dep_region`（当前 `[194, 245, 90, 35]`）截图并 OCR：`--psm 7 -l chi_sim`，判断文本是否包含“技术中心”。两次之间无等待。
+- `save_fail_shots=False` 时失败直接返回 `False`、不落盘失败截图（供 `_wait_for_dashboard` 高频轮询）；`save_debug=False` 时 `screenshot()` 不写调试图；`verbose=False` 时不打印每次 OCR 的 DEBUG 行。
+- `save_fail_shots=True`（默认）且失败：无论 `debug_mode` 是否开启，都保存全屏 BGR 图 `*_main_page_fail_full.png` 与区域彩色图 `*_main_page_fail_region_{x},{y},{w},{h}.png` 到 `log/`（`cs.OUTPUT_DIR`），返回 `False`；`dash_page()` 随即抛出 `IncorrectPageError`。debug 开启时 `screenshot()` 还会额外落盘其 4 张调试图。
 
-### 2.3 仪表盘 `dash_page()`
+### 2.3 仪表盘 `dash_page(skip_main_page_check=False)`
 
 1. `cs.debug_mode` 为真时先 `setup_output_directory(cs.OUTPUT_DIR)`：**清空并重建整个 `log/`**。
-2. `is_main_page()` 失败 → `raise IncorrectPageError()`。
+2. `skip_main_page_check=False`（默认）时 `is_main_page()` 失败 → `raise IncorrectPageError()`；`True` 表示调用方（`main` 的 `_wait_for_dashboard`）已确认就绪，跳过重复校验。
 3. 全屏 `screenshot('gray', 'department_status')`；`get_remain_times()` 按 `departments_coords['dash_page']` 的 YAML 顺序（tech、work、medical、armor）逐部门调用 `department_status()`。状态含义：
    - `-1`：已完成可领取；
    - `-2`：空闲中；
@@ -139,18 +141,18 @@ docs/                     架构、设计与归档文档
 ### 2.6 部门状态与 OCR / 图像
 
 - `department_status(dash_img, dep_coords, dep_name='')`：
-  1. 裁 `free/free_size` → 调 `OCR_is_free()`（内部用 `-l chi_sim` OCR 后与“空闲中”做 `fuzz.ratio`，`> 60` 则 `is_free=True`）→ **无论结果如何**，再用 `-l chi_sim` 对同一区域 OCR 一次并打印 `[DEBUG department_status]` 行（第二次仅用于观察，不受 `debug_mode` 控制）→ `is_free` 为真返回 `-2`，否则继续。
+  1. 裁 `free/free_size` → 调 `OCR_is_free_with_text()` 只做**一次** `-l chi_sim` OCR，返回 `(是否空闲中, 原始文本)`（内部与“空闲中”做 `fuzz.ratio`，`> 60` 则 `is_free=True`），同一结果用于打印 `[DEBUG department_status]` 行（该行不受 `debug_mode` 控制）→ `is_free` 为真返回 `-2`，否则继续。`OCR_is_free()` 仍保留，内部转调 `OCR_is_free_with_text()`。
   2. 裁 `timmer/timmer_size`，`OCR_remain_time()` 用 `--psm 7` + 白名单 `0123456789:`；原始输出严格为空串 → `None`；仅空白则 strip 后为 `''`。两者经 `time_to_seconds()` 都无法解析，最终均为 `-1`。
   3. `time_to_seconds()` 按 `:` 拆成**恰好 3 段**转整数秒；任何解析失败（如 `MM:SS`、噪声 `7`、字母）→ `None` → `department_status` 返回 `-1`。不校验时/分/秒范围。
   4. 可解析时返回秒数。
 - `OCR_item_name()` 使用 `config['OCR_configs'][dep]`；把“番”替换为“盔”；debug 时打印替换后、strip 前的文本。`best_match_item()` 只 `strip()` 输入，遍历 reference 取 `fuzz.ratio` 最高分（严格 `>`，并列取先出现者），无命中返回 `(None, 0)`。
 - `OCR_price()`：`--oem 3 --psm 6` + 白名单 `0123456789,`；删掉所有非数字字符；为空返回 `None`；否则 `int(price)`（可为 0）；打印识别结果。
 
-**截图 `core.vision.screenshot(type='binary', hint='placeholder', region=None)`**：
+**截图 `core.vision.screenshot(type='binary', hint='placeholder', region=None, save_debug=True)`**：
 
 - 区域给定时 `ImageGrab.grab(bbox=(x, y, x+w, y+h))`，否则全屏；RGB→BGR 得 `original_img`；再转灰度并求 Otsu 阈值；`final_thresh = max(otsu_thresh, 50)`，全屏（无 region）再减 10；以该阈值做 `THRESH_BINARY` 得 `binary`。
 - `type='binary'` 返回 `binary`；`'original'` 返回 BGR 图；`'gray'` 返回灰度；`'combined_binary'` 额外对红色通道以固定阈值 128 二值化后与 `binary` 异或（用于价格页）；其他类型抛 `ValueError`。
-- `debug_mode` 为真时，**任何 type** 的调用都会保存 `{时间戳}_{hint}_original/_gray/_binary/_combinedBinary.png` 四张图；其中保存的 `combinedBinary` 用红色通道 **Otsu** 阈值后异或，与 `combined_binary` 返回值（固定 128）不同，仅用于观察。
+- `debug_mode` 为真且 `save_debug=True`（默认）时，**任何 type** 的调用都会保存 `{时间戳}_{hint}_original/_gray/_binary/_combinedBinary.png` 四张图；`save_debug=False` 供就绪轮询等高频截图场景使用。其中保存的 `combinedBinary` 用红色通道 **Otsu** 阈值后异或，与 `combined_binary` 返回值（固定 128）不同，仅用于观察。
 - `cropImage()` 在 debug 下保存 `{时间戳}_cropped_{x},{y},{w},{h}.png`；`match_list_items()` debug 下保存 `list_lines`（把边缘图转 RGB 后画绿线保存）。
 - `match_list_items()`：`list_point/list_size` 区域灰度截图 → `Canny(10, 40)` → `HoughLinesP(..., threshold=100, minLineLength=list_size[0]*0.8, maxLineGap=50)` → 收集水平线 (`abs(y2-y1) < 5`) → `cut_by_lines()` 按线切分，`minArea = int(item_size[0]*item_size[1]*0.8)`（实际比较 `cell.size` 像素总数并严格 `>`，非黑像素数；`cut_by_lines` 会原地向传入列表 append 图像高度并排序），返回 `[(cell_img, center_y)]`。边界：`lines is None` 抛异常（debug 下会在 `debug_visualize_lines` 先抛 `TypeError`）；若 `lines` 非空但无水平线，`horizontal_lines` 为空列表，`cut_by_lines` 补入图像高度后**按当前区域尺寸会把整图当作一个 cell 返回**（348×816 远大于 24,729 的 `minArea`）；`if horizontal_lines is None` 为死代码。
 
@@ -184,12 +186,12 @@ docs/                     架构、设计与归档文档
 | 3 | `click_login(login_btn_pos)`（缩放点击 + 2s）→ 等 `check_game_app_tile`（左侧“最近在玩→三角洲行动”模板） |
 | 4 | 等 `check_game_app_tile` 命中后读取前台进程：若进程名小写含 `gameinput` → `taskkill /f /im GameInputSvc.exe` + 等 1s；`jitter_sleep(0.5)` → `click_game_app(game_app_pos)`（+1s）→ 等 `check_launch_button`（“⚡启动”按钮模板） |
 | 5 | `click_launch_btn(launch_btn_pos)`（点击 + 2s） |
-| 6 | 在 `wait_game_launch` 秒内轮询 `find_window`（同原实现）；窗口出现后**仍等满 `wait_game_launch` 总时长**（`_wait_check(remaining)`）；随后 `_ensure_game_foreground(hwnd, game_anchor_timeout)`：反复 `bring_to_foreground(hwnd)` 并校验前台 hwnd 或同 PID，失败/超时打印当前前台进程并返回 False，**不执行 OCR**。`_check_mode_label` 在 OCR **前后**都验前台（被切走时先尝试重新置前，OCR 后若已被切走则作废结果）。整屏 OCR 找“烽火地带”（PSM 11 的 1.0×，未确认再试 1.5×；候选局部放大 2× 用 PSM 6 复检并合并同一行 token，fuzzy≥85），用命中框的 `center` 作为动态点击坐标。外层 `mode_attempt` 最多 3 次：OCR 命中后再验前台、`_capture` 后再验前台、点击前用即时坐标；若 OCR 后/截图后前台已切换则丢弃本轮不点击并重新等待 OCR；第一次 `click_game_mode(center)` 后若前台被切走则跳过第二次点击转入状态等待。**不再使用 `mode_btn_pos` 的固定值**。OCR/重试超时 `game_anchor_timeout = max(20, wait_before_space×2)` 秒 → 返回 False。2026-12-15 00:12 的实测是：OCR 开始时前台是游戏、OCR 耗时 3.3s 期间 WeGame 弹窗抢回前台，旧代码用 OCR 之前的命中坐标点击到了 WeGame；**事后那张 `login_06_before_click_mode` 截图（WeGame 页面）本身并不含“烽火地带”，对它重新 OCR 返回 None**，命中来自切换前的游戏截图。所以只做 OCR 前的前台校验不够，必须校验 OCR 完成后到点击瞬间的前台 |
+| 6 | 先以 `wait_game_launch` 秒为窗口出现预算轮询 `find_window`（`time.monotonic()` 计时）；找到窗口后**不再等满配额**，改用 `win32gui.IsWindowVisible` + 1s 抖动轮询等待窗口显示可见（含可见等待与模式检测的总截止 `load_deadline = launch_start + wait_game_launch + game_anchor_timeout`）。可见后 `_ensure_game_foreground(hwnd, game_anchor_timeout)`：若 `_game_is_foreground(hwnd)` 已为真直接返回（不再 `bring_to_foreground` 的 1s 等待），否则反复 `bring_to_foreground(hwnd)` 并校验前台 hwnd 或同 PID，失败/超时打印当前前台进程并返回 False，**不执行 OCR**。`_check_mode_label` 在 OCR **前后**都验前台（被切走时先尝试重新置前，OCR 后若已被切走则作废结果）。整屏 OCR 找“烽火地带”（PSM 11 的 1.0×，未确认再试 1.5×；候选局部放大 2× 用 PSM 6 复检并合并同一行 token，fuzzy≥85），用命中框的 `center` 作为动态点击坐标。外层 `mode_attempt` 最多 3 次：OCR 命中后再验前台、`_capture` 后再验前台、点击前用即时坐标；若 OCR 后/截图后前台已切换则丢弃本轮不点击并重新等待 OCR；命中后只调用 `click_game_mode(center)` 点击**一次**（2026-12-16 规则更新：不再双击），`click_game_mode` 点击后不再固定 sleep，直接转入 `_wait_for_game_lobby` 轮询大厅/弹窗状态（若点击后前台被切走也转入状态等待）。`find_text_anchor()` 在某个粗扫候选放大复检确认命中后，跳过中心落在该命中 bbox 内的其它粗扫碎片候选，避免同一“烽火地带”标签被拆成多个 token 时重复 OCR。**不再使用 `mode_btn_pos` 的固定值**。模式锚点等待使用剩余总预算 `load_deadline - time.monotonic()`（每次 `mode_attempt` 重算），`_wait_for_anchor(..., interval=1.0)` 未命中后约 1s 再试；总预算耗尽 → 返回 False。`game_anchor_timeout = max(20, wait_before_space×2)` 仍用于置前、大厅与菜单锚点超时。2026-12-15 00:12 的实测是：OCR 开始时前台是游戏、OCR 耗时 3.3s 期间 WeGame 弹窗抢回前台，旧代码用 OCR 之前的命中坐标点击到了 WeGame；**事后那张 `login_06_before_click_mode` 截图（WeGame 页面）本身并不含“烽火地带”，对它重新 OCR 返回 None**，命中来自切换前的游戏截图。所以只做 OCR 前的前台校验不够，必须校验 OCR 完成后到点击瞬间的前台 |
 | 7 | 仅在 `_game_is_foreground(hwnd)` 为真时调用 `detect_game_state()`；前台不是游戏窗口时不判定（不发送空格/Tab），并最多每秒尝试一次 `bring_to_foreground(hwnd)` 以在前台被抢走后恢复。`popup_continue` 命中（优先）→ `press_space()` 单次，最多 3 次，继续轮询；`lobby_hud` 连续两次命中 → 通过；`unknown` 继续等；`game_anchor_timeout` 超时 → False。`wait_before_space` 不再作为固定等待时长 |
 | 8 | `press_tab()` 后等 `topnav_teqinchu` 模板（超时 `max(10, wait_before_space)` 秒；同样要求前台为游戏窗口），超时后检测状态（同样要求前台）：`popup` → `_wait_for_game_lobby` 关闭并确认大厅后重试 Tab，`lobby` → 重试 Tab，`unknown` → False；Tab 最多 2 次 |
-| 9 | `skip_step9=False`：`click_dash_entry(dash_entry_pos)`（点击 + 3s）；`skip_step9=True`（补货）：只打印跳过 |
+| 9 | `skip_step9=False`：`click_dash_entry(dash_entry_pos)`（点击 + 0.6s；页面就绪改由步骤 10 的 `_wait_for_dashboard` 轮询保证，原固定 3s 已移除）；`skip_step9=True`（补货）：只打印跳过 |
 
-锚点实现位于 `core/anchors.py`（不负责等待与输入）：模板来自 `assets/anchors/`，按 1920×1080 基准定位；`grab_screen_gray_base()` 每次抓主屏并归一到 1920×1080 灰度图。模板匹配使用 `TM_CCOEFF_NORMED`，阈值 0.88，各模板的搜索窗与文件见 `TEMPLATE_SPECS`；`check_account_list_open` = 暗像素占比 >0.75 **且** 登录按钮模板分 <0.70；`check_login_ready` 只要求登录按钮模板命中（暗像素占比仅写调试文字，深色登录背景会达到 0.71 但列表实际已收起）；`detect_game_state` 同时匹配 `lobby_hud` 与 `popup_continue` 并让弹窗优先。`find_text_anchor()` 是两步 OCR：整屏粗扫候选 → 局部放大复检并合并同一行 token；`check_mode_label()` 的 `center` 是 OCR 框中心。`_wait_for_anchor` 每最多 0.5s 抓屏检查一次，命中/未命中/超时都会打印 `[锚点]` 调试行；超时还调用 `debug_capture.snapshot('anchor_timeout', phase='timeout', extra=...)`（仅当捕获开关开启才落盘）。`_wait_for_game_lobby`、`_tab_and_wait_main_menu` 打印状态分数与空格次数等调试信息。`AccountPanel._ensure_game_foreground` 反复置前并校验（日志带当前前台进程/标题），`_game_is_foreground(hwnd)` 判定同 hwnd 或同 PID；OCR 模式锚点、大厅/弹窗状态判定、Tab 后的菜单锚点都必须先通过这个前台门禁。**注意截图→OCR→点击之间存在时间差（TOCTOU）**：`_check_mode_label` 在 OCR 后必须再次校验前台，命中结果无效时重新轮询；点击循环还会在 OCR 后、调试截图后和两次点击之间复核前台，不能拿旧截图的结果直接点。
+锚点实现位于 `core/anchors.py`（不负责等待与输入）：模板来自 `assets/anchors/`，按 1920×1080 基准定位；`grab_screen_gray_base()` 每次抓主屏并归一到 1920×1080 灰度图。模板匹配使用 `TM_CCOEFF_NORMED`，阈值 0.88，各模板的搜索窗与文件见 `TEMPLATE_SPECS`；`check_account_list_open` = 暗像素占比 >0.75 **且** 登录按钮模板分 <0.70；`check_login_ready` 只要求登录按钮模板命中（暗像素占比仅写调试文字，深色登录背景会达到 0.71 但列表实际已收起）；`detect_game_state` 同时匹配 `lobby_hud` 与 `popup_continue` 并让弹窗优先。`find_text_anchor()` 是两步 OCR：整屏粗扫候选 → 局部放大复检并合并同一行 token；确认命中的 bbox 会覆盖同一标签的其余粗扫碎片候选（跳过复检，不再重复 OCR）；`check_mode_label()` 的 `center` 是 OCR 框中心。`_wait_for_anchor(..., interval=0.5)` 未命中后按 interval 抖动休眠（默认 0.5s；步骤6 的“烽火地带”加载轮询传 1.0s）再抓屏检查；命中/超时始终打印 `[锚点]` 调试行，未命中只在首次及之后最多每 10s 打印一条；步骤6 的 `check_mode_label(verbose=False)` 不再每轮输出 `[锚点OCR]` 明细（命中详情由 `[锚点] 命中` 的 result.detail 带出）；超时还调用 `debug_capture.snapshot('anchor_timeout', phase='timeout', extra=...)`（仅当捕获开关开启才落盘）。`_wait_for_game_lobby`、`_tab_and_wait_main_menu` 打印状态分数与空格次数等调试信息。`AccountPanel._ensure_game_foreground` 反复置前并校验（日志带当前前台进程/标题），`_game_is_foreground(hwnd)` 判定同 hwnd 或同 PID；OCR 模式锚点、大厅/弹窗状态判定、Tab 后的菜单锚点都必须先通过这个前台门禁。**注意截图→OCR→点击之间存在时间差（TOCTOU）**：`_check_mode_label` 在 OCR 后必须再次校验前台，命中结果无效时重新轮询；点击循环还会在 OCR 后、调试截图后和点击前复核前台，不能拿旧截图的结果直接点。
 
 调试截图捕获（仅当 `debug_capture` 开启时，由 `AccountPanel._login_and_navigate` 内的 `debug_capture.snapshot(label, phase='before', extra={'account': name, 'skip_step9': skip_step9})` 写盘）：按流程顺序共 8 个“动作前”关键点，无逐秒 tick，也不捕获制造 / 补货内部。`login_00_start`（登录按钮锚点命中后、步骤 1 前；无步骤 1 时即点账号前）→ `login_02_before_click_account`（账号下拉面板锚点命中后）→ `login_03_before_click_login`（登录就绪锚点命中后）→ `login_04_before_click_app`（游戏入口锚点命中 + 前台检查 / 可能的 GameInputSvc 处理与 0.5s 抖动之后）→ `login_05_before_click_launch`（启动按钮锚点命中后）→ `login_06_before_click_mode`（OCR 确认“烽火地带”并得到动态坐标后）→ `login_07_before_tab`（大厅 HUD 连续命中确认后，弹窗已被空格关闭时也到这里）→ `login_08_before_step9`（“特勤处”导航锚点命中后；`skip_step9=True` 也抓这一张）。每张为全屏彩色 PNG（不传 `region`）。原 `login_07_before_press_space` 已改名为 `login_07_before_tab`。
 
@@ -354,7 +356,7 @@ docs/                     架构、设计与归档文档
 | `wegame.login_btn_pos`、`game_app_pos`、`launch_btn_pos`、`dash_entry_pos` | 步骤 3/4/5/9 点击坐标 |
 | `wegame.mode_btn_pos` | 字段仍被 GUI 保存，但**登录链不再使用**：步骤6 用 OCR 返回的“烽火地带”框中心动态点击 |
 | `wegame.wait_before_app`、`wait_before_space` | 不再直接固定休眠：分别作为 WeGame 锚点等待时限（`max(5, wait_before_app+5)` 秒）与游戏画面锚点超时（`max(20, wait_before_space×2)`；菜单/重试用 `max(10, wait_before_space)`）的基准。GUI 默认值 6/10，仓库示例值 10/7 |
-| `wegame.wait_game_launch` | 步骤6：从点击启动后开始轮询游戏窗口并等满该总时长（原行为）；之后才开始 OCR 语义锚点等待（超时见上） |
+| `wegame.wait_game_launch` | 步骤6：窗口出现 + 窗口可见的最晚等待预算（不再等满）；可见后立即开始 OCR 语义锚点轮询。总截止为 `launch_start + wait_game_launch + game_anchor_timeout`（从 `launch_start` 起算） |
 | `wegame.exit_method` | `alt_f4` / `wm_close` / `taskkill`；无 GUI 控件；应用层缺失默认 `taskkill`；GUI 导航阶段固定文案错误地写“taskkill 强制结束” |
 | `wegame.loop_interval` | 无有效 `estimated_end` 时的预约降级间隔（秒），默认 28800 |
 | `wegame.wegame_path` | WeGame 路径；空/不存在时自动查找；仓库示例为作者本机路径 |

@@ -34,11 +34,20 @@ def OCR_remain_time(image):
     return None
 
 
-def OCR_is_free(image):
+def OCR_is_free_with_text(image):
+    """对空闲检测区域 OCR 一次，返回 (是否空闲中, 原始文本)。
+
+    同时供 department_status 打印 DEBUG 行，避免对同一区域重复 OCR。
+    """
     t_config = r'-l chi_sim'
     text = pytesseract.image_to_string(image, config=t_config)
     match_score = fuzz.ratio(text, '空闲中')
-    return match_score > 60
+    return match_score > 60, text
+
+
+def OCR_is_free(image):
+    is_free, _ = OCR_is_free_with_text(image)
+    return is_free
 
 
 def OCR_item_name(image, dep):

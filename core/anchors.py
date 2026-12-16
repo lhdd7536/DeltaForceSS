@@ -346,6 +346,21 @@ def _dedupe_candidates(candidates):
     return kept
 
 
+def _candidate_covered_by_hit(candidate, hit):
+    """粗扫候选中心是否落在已确认命中的 bbox 内。
+
+    Tesseract 常把“烽火地带”拆成同一行的多个碎片（如 '烽火'/'地'/'带'）。
+    首个候选放大复检确认完整关键词后，其余落在该命中 bbox 内的碎片无需再逐一复检。
+    """
+    if hit is None or not hit.bbox:
+        return False
+    hx, hy, hw, hh = hit.bbox
+    cx = candidate['x'] + candidate['w'] / 2.0
+    cy = candidate['y'] + candidate['h'] / 2.0
+    margin = 4
+    return hx - margin <= cx <= hx + hw + margin and hy - margin <= cy <= hy + hh + margin
+
+
 def _refine_text_candidate(gray, candidate, keyword, min_score):
     """以粗扫候选为中心放大复检，合并同一行的 token 后确认完整关键字。"""
     x = candidate['x']
@@ -445,6 +460,13 @@ def find_text_anchor(gray=None, keyword=MODE_KEYWORD, *, min_score=DEFAULT_TEXT_
                   f'{len(candidates)} 个' + (f' -> {summary}' if summary else ''))
         confirmed = []
         for cand in candidates[:_MAX_COARSE_CANDIDATES]:
+            covering = next((hit for hit in confirmed
+                             if _candidate_covered_by_hit(cand, hit)), None)
+            if covering is not None:
+                if verbose:
+                    print(f"[锚点OCR] 候选 {cand['text']!r} 位于已确认命中 "
+                          f"bbox={covering.bbox} 内，跳过复检")
+                continue
             try:
                 hit = _refine_text_candidate(gray, cand, keyword, min_score)
             except Exception as exc:

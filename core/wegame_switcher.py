@@ -412,10 +412,12 @@ def click_launch_btn(pos):
 
 
 def click_game_mode(pos):
-    """步骤 6：在游戏大厅中点击烽火地带模式"""
+    """步骤 6：点击一次烽火地带模式（只点一次，不需要双击）。
+
+    点击后不再固定等待：调用方随后用 _wait_for_game_lobby 轮询大厅/弹窗状态，
+    就绪即继续。
+    """
     click_position(pos)
-    print(f'  已点击烽火地带 {pos}')
-    jitter_sleep(1)
 
 
 def press_space():
@@ -437,9 +439,13 @@ def press_tab():
 
 
 def click_dash_entry(pos):
-    """步骤 9：点击特勤处入口"""
+    """步骤 9：点击特勤处入口。
+
+    点击后只等点击生效（页面就绪由步骤 10 的 _wait_for_dashboard 轮询保证，
+    原固定 3s 等待已移除，可提前 2~3s 进入制造检测）。
+    """
     click_position(pos)
-    jitter_sleep(3)
+    jitter_sleep(0.6)
 
 
 # ── 游戏窗口 ──────────────────────────────────────────

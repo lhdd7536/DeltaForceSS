@@ -64,6 +64,7 @@ def _make_login_panel(monkeypatch, events, state_plan=('lobby',)):
     monkeypatch.setattr(ap, 'wegame_switcher', fake_switcher)
     # 假的 find_window 返回 123；置前/状态/菜单锚点都要求它在前台。
     monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: 123)
+    monkeypatch.setattr(ap.win32gui, 'IsWindowVisible', lambda hwnd: True)
     monkeypatch.setattr(ap.win32gui, 'GetWindowText', lambda hwnd: '')
     monkeypatch.setattr(ap.win32process, 'GetWindowThreadProcessId', lambda hwnd: (0, 0))
     monkeypatch.setattr(ap.psutil, 'Process',
@@ -89,7 +90,7 @@ def _make_login_panel(monkeypatch, events, state_plan=('lobby',)):
     monkeypatch.setattr(anchor_module, 'check_launch_button',
                         lambda: ok('launch_button', (1409, 893, 260, 50), (1539, 918)))
     monkeypatch.setattr(anchor_module, 'check_mode_label',
-                        lambda: ok('mode_label', (175, 978, 86, 29), (218, 992), score=100.0))
+                        lambda **kwargs: ok('mode_label', (175, 978, 86, 29), (218, 992), score=100.0))
     monkeypatch.setattr(anchor_module, 'check_topnav_teqinchu',
                         lambda: ok('topnav_teqinchu', (800, 34, 90, 45), (845, 56)))
 
@@ -143,8 +144,8 @@ def test_login_capture_checkpoints_before_actions(monkeypatch, skip_step9):
 
     expected_actions = [
         'click_account_management', 'click_account', 'click_login',
-        'click_game_app', 'click_launch_btn', 'find_window', 'bring_to_foreground',
-        'click_game_mode', 'click_game_mode', 'press_tab',
+        'click_game_app', 'click_launch_btn', 'find_window',
+        'click_game_mode', 'press_tab',
     ]
     if not skip_step9:
         expected_actions.append('click_dash_entry')
@@ -168,7 +169,7 @@ def test_login_capture_checkpoints_before_actions(monkeypatch, skip_step9):
 
     # 步骤6 的点击必须用 OCR 返回的动态中心，而不是旧的固定 mode_btn_pos。
     mode_calls = [e[2] for e in events if e[0] == 'action' and e[1] == 'click_game_mode']
-    assert mode_calls == [((218, 992),), ((218, 992),)]
+    assert mode_calls == [((218, 992),)]
 
 
 def test_login_popup_state_pressed_space_once_then_lobby(monkeypatch, capsys):
@@ -242,7 +243,7 @@ def test_foreground_stolen_during_ocr_discards_click_and_retries(monkeypatch, ca
     monkeypatch.setattr(ap.wegame_switcher, 'bring_to_foreground', fake_bring)
     calls = {'n': 0}
 
-    def flaky_mode():
+    def flaky_mode(**kwargs):
         calls['n'] += 1
         if calls['n'] == 1:
             # 模拟 OCR 耗时期间 WeGame 把前台抢走
@@ -252,10 +253,93 @@ def test_foreground_stolen_during_ocr_discards_click_and_retries(monkeypatch, ca
 
     monkeypatch.setattr(ap.anchors, 'check_mode_label', flaky_mode)
     assert panel._login_and_navigate(account, wg_cfg) is True
-    # 第一轮 OCR 命中被作废，没有产生点击；重新置前后第二轮才点击两次。
+    # 第一轮 OCR 命中被作废，没有产生点击；重新置前后第二轮只点击一次。
     mode_calls = [e[2] for e in events if e[0] == 'action' and e[1] == 'click_game_mode']
-    assert mode_calls == [((218, 991),), ((218, 991),)]
+    assert mode_calls == [((218, 991),)]
     assert calls['n'] == 2
     out = capsys.readouterr().out
     assert 'OCR 完成后前台已切换' in out
     assert '尝试重新置前' in out
+
+
+def test_login_no_longer_sleeps_out_launch_quota_and_waits_for_window_visible(
+        monkeypatch, capsys):
+    """找到窗口后不再等满 wait_game_launch；只以 1s 轮询等待窗口可见并立刻做 OCR 锚点。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    wg_cfg['wait_game_launch'] = 83
+    sleeps = []
+    monkeypatch.setattr(ap, 'jitter_sleep', lambda seconds: sleeps.append(seconds))
+    visibility = {'n': 0}
+
+    def fake_visible(hwnd):
+        visibility['n'] += 1
+        return visibility['n'] >= 4
+
+    monkeypatch.setattr(ap.win32gui, 'IsWindowVisible', fake_visible)
+
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    # 旧实现会调用 _wait_check(剩余秒数) 等满 83s；新实现不再有这种等待。
+    assert not any(e[0] == 'wait' for e in events)
+    assert sleeps.count(1.0) >= 2
+    assert visibility['n'] >= 4
+    out = capsys.readouterr().out
+    assert '等待游戏加载（最长 83 秒）' in out
+    assert '游戏窗口已可见' in out
+
+
+def test_wait_for_anchor_accepts_custom_poll_interval(monkeypatch):
+    """冷却等待要使用调用方给的 interval（模式标签就绪轮询用 1s）。"""
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    sleeps = []
+    monkeypatch.setattr(ap.time, 'monotonic', lambda: 0.0)
+    monkeypatch.setattr(ap, 'jitter_sleep', lambda seconds: sleeps.append(seconds))
+    calls = iter([
+        ap.anchors.AnchorResult('test_anchor', False, 0.1, '未命中'),
+        ap.anchors.AnchorResult('test_anchor', True, 1.0, '命中'),
+    ])
+
+    result = panel._wait_for_anchor(
+        '测试账号', '测试锚点', 5.0, lambda: next(calls), interval=1.0)
+
+    assert result is not None and result.ok
+    assert sleeps == [1.0]
+
+
+def test_mode_polling_uses_quiet_ocr_output(monkeypatch, capsys):
+    """模式标签加载轮询不打印每轮 OCR 明细，只保留命中/节流后的未命中日志。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    seen = []
+
+    def fake_mode_check(**kwargs):
+        seen.append(kwargs)
+        return ap.anchors.AnchorResult('mode_label', True, 100.0, 'OCR 命中',
+                                       (175, 978, 86, 29), (218, 992))
+
+    monkeypatch.setattr(ap.anchors, 'check_mode_label', fake_mode_check)
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    assert seen and all(kw.get('verbose') is False for kw in seen)
+    out = capsys.readouterr().out
+    assert '命中「烽火地带 OCR 标签' in out
+    assert '[锚点OCR]' not in out
+
+
+def test_wait_for_anchor_throttles_miss_logs_to_10_seconds(monkeypatch, capsys):
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    clock = [0.0]
+    monkeypatch.setattr(ap.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(ap, 'jitter_sleep',
+                        lambda seconds: clock.__setitem__(0, clock[0] + 1.0))
+    monkeypatch.setattr(ap.debug_capture, 'snapshot', lambda *a, **k: None)
+
+    def always_miss():
+        return ap.anchors.AnchorResult('test_anchor', False, 0.1, '未命中原因')
+
+    assert panel._wait_for_anchor('测试账号', '测试锚点', 30.0, always_miss) is None
+    out = capsys.readouterr().out
+    # 30s 内只在 0s、10s、20s 打了未命中日志（旧逻辑每 2s 一条，约 15 条）。
+    assert out.count('未命中（已等') == 3
+    assert '超时「测试锚点」' in out

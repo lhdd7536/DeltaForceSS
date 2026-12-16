@@ -40,13 +40,14 @@ def cut_by_lines(list_img, horizontal_lines, min_area, prefix='cell'):
 
 
 # Screenshot
-def screenshot(type='binary', hint='placeholder', region=None):
+def screenshot(type='binary', hint='placeholder', region=None, save_debug=True):
     """截图并返回指定类型图像。
 
     region (x, y, w, h) 为物理像素坐标（调用方通常已按分辨率缩放）。
     type='binary' 使用 Otsu 阈值（全屏时额外 -10）二值化；
     type='combined_binary' 则改用固定阈值 128 提取红色通道后与二值图异或
     （debug 保存的 *_combinedBinary 图使用 Otsu，仅用于观察，与返回值不同）。
+    save_debug=False 时不落盘调试图，供就绪轮询等高频截图场景使用。
     """
     if region:
         x, y, w, h = region
@@ -70,7 +71,7 @@ def screenshot(type='binary', hint='placeholder', region=None):
 
     _, binary = cv2.threshold(gray, final_thresh, 255, cv2.THRESH_BINARY)
 
-    if cs.debug_mode:
+    if cs.debug_mode and save_debug:
         red_channel = original_img[:, :, 2]
         _, red_binary = cv2.threshold(red_channel, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         combined_binary = cv2.bitwise_xor(binary, red_binary)
