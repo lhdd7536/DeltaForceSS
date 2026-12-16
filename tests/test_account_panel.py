@@ -114,7 +114,7 @@ def _make_login_panel(monkeypatch, events, state_plan=('lobby',)):
         'switch_account_btn_pos': [10, 10], 'login_btn_pos': [20, 20],
         'game_app_pos': [30, 30], 'launch_btn_pos': [40, 40],
         'mode_btn_pos': [999, 999], 'dash_entry_pos': [60, 60],
-        'wait_before_app': 1, 'wait_game_launch': 2, 'wait_before_space': 1,
+        'wait_game_launch': 2,
     }
     return panel, account, wg_cfg
 
@@ -286,6 +286,47 @@ def test_login_no_longer_sleeps_out_launch_quota_and_waits_for_window_visible(
     out = capsys.readouterr().out
     assert '等待游戏加载（最长 83 秒）' in out
     assert '游戏窗口已可见' in out
+
+
+def test_anchor_timeouts_are_fixed_and_ignore_legacy_wait_keys(monkeypatch):
+    """旧 wait_before_app / wait_before_space 不再影响锚点超时，超时来自代码内常量。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    wg_cfg['wait_before_app'] = 1
+    wg_cfg['wait_before_space'] = 999
+
+    seen = []
+    real_wait = panel._wait_for_anchor
+
+    def record_wait(name, label, timeout, check, interval=0.5):
+        seen.append((label, timeout))
+        return real_wait(name, label, timeout, check, interval=interval)
+
+    panel._wait_for_anchor = record_wait
+
+    real_ensure = panel._ensure_game_foreground
+
+    def record_ensure(name, hwnd, timeout):
+        seen.append(('ensure_game_foreground', timeout))
+        return real_ensure(name, hwnd, timeout)
+
+    panel._ensure_game_foreground = record_ensure
+
+    real_lobby = panel._wait_for_game_lobby
+
+    def record_lobby(name, timeout, hwnd=None, max_popup_presses=3):
+        seen.append(('wait_for_game_lobby', timeout))
+        return real_lobby(name, timeout, hwnd=hwnd,
+                          max_popup_presses=max_popup_presses)
+
+    panel._wait_for_game_lobby = record_lobby
+
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    assert ('WeGame 登录按钮', ap.WEGAME_ANCHOR_TIMEOUT) in seen
+    assert ('WeGame 三角洲行动入口', ap.WEGAME_ANCHOR_TIMEOUT) in seen
+    assert ('ensure_game_foreground', ap.GAME_ANCHOR_TIMEOUT) in seen
+    assert ('wait_for_game_lobby', ap.GAME_ANCHOR_TIMEOUT) in seen
+    assert ('主菜单顶部“特勤处”标签', ap.MENU_ANCHOR_TIMEOUT) in seen
 
 
 def test_wait_for_anchor_accepts_custom_poll_interval(monkeypatch):

@@ -38,6 +38,12 @@ from core import foreground_watch
 ACCOUNTS_FILE = os.path.join(PROJECT_ROOT, 'data', 'accounts.yaml')
 USER_CONFIG_FILE = os.path.join(PROJECT_ROOT, 'user_config.yaml')
 
+# 登录导航锚点超时（秒）。原 wait_before_app / wait_before_space 配置推导值
+# 已改为代码内固定常量，不再由 GUI 或 accounts.yaml 控制。
+WEGAME_ANCHOR_TIMEOUT = 15.0
+GAME_ANCHOR_TIMEOUT = 20.0
+MENU_ANCHOR_TIMEOUT = 10.0
+
 
 def _load_yaml(path):
     data = load_ruamel(path)
@@ -329,7 +335,6 @@ class AccountPanel(ttk.Frame):
         phase2 = ttk.LabelFrame(wg_inner, text='启动阶段（步骤 4-5）', padding=4)
         phase2.grid(row=2, column=0, sticky='nsew', padx=2, pady=2)
         _add_coord_row(phase2, '4', '三角洲应用', 'game_app_pos', [150, 400])
-        _add_wait_row(phase2, '     等待:', 'wait_before_app', 6)
         _add_coord_row(phase2, '5', '启动按钮', 'launch_btn_pos', [960, 800])
 
         # ── 导航阶段（步骤 6-9），右侧 ──
@@ -338,7 +343,6 @@ class AccountPanel(ttk.Frame):
         _add_coord_row(phase3, '6', '烽火地带', 'mode_btn_pos', [511, 835])
         _add_wait_row(phase3, '     游戏加载等待:', 'wait_game_launch', 80)
         ttk.Label(phase3, text='步骤7 按空格:  (自动执行，跳过开场动画)').pack(anchor=tk.W, pady=1)
-        _add_wait_row(phase3, '     跳动画前等待:', 'wait_before_space', 10)
         ttk.Label(phase3, text='步骤8 按 Tab:  (自动执行)').pack(anchor=tk.W, pady=1)
         _add_coord_row(phase3, '9', '特勤处入口', 'dash_entry_pos', [600, 350])
         ttk.Label(phase3, text='步骤10 自动制造:  (自动执行一轮制造检测)').pack(anchor=tk.W, pady=1)
@@ -728,17 +732,15 @@ class AccountPanel(ttk.Frame):
         """步骤 1-9：完整登录导航流程，成功后返回 True。skip_step9=True 时不点击特勤处（补货用）
 
         登录链各等待点使用画面锚点轮询（core/anchors.py），不再“睡够固定秒数就动作”。
-        原有 wait_before_app / wait_before_space 只作为相应锚点等待时限的基准；
-        锚点超时直接返回 False，不继续执行后续点击。wait_game_launch 是窗口出现 +
-        窗口可见的最晚预算，不再强制睡满；窗口可见后立即轮询 OCR 语义锚点。
+        WeGame/游戏内锚点超时使用代码内固定常量；锚点超时直接返回 False，不继续执行
+        后续点击。wait_game_launch 是窗口出现 + 窗口可见的最晚预算，不再强制睡满；
+        窗口可见后立即轮询 OCR 语义锚点。
         """
         name = account.get('name', '未知')
         foreground_watch.set_game_hwnd(None)
-        wait_before_app = max(1, int(wg_cfg.get('wait_before_app', 6)))
-        wait_space = max(1, int(wg_cfg.get('wait_before_space', 10)))
-        ui_anchor_timeout = max(5.0, float(wait_before_app) + 5.0)
-        game_anchor_timeout = max(20.0, float(wait_space) * 2.0)
-        menu_anchor_timeout = max(10.0, float(wait_space))
+        ui_anchor_timeout = WEGAME_ANCHOR_TIMEOUT
+        game_anchor_timeout = GAME_ANCHOR_TIMEOUT
+        menu_anchor_timeout = MENU_ANCHOR_TIMEOUT
 
         def _capture(label):
             """登录链关键点捕获：等待结束后、动作前（只由 debug_capture 开关决定是否落盘）"""

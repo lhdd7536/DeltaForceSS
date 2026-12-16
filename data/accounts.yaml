@@ -55,9 +55,7 @@ wegame:
   dash_entry_pos:
     - 831
     - 58
-  wait_before_app: 10
   wait_game_launch: 83
-  wait_before_space: 7
   # 历史遗留字段，当前代码不读取（保留以兼容旧配置）
   craft_start_wait: 70
   # 退出方式：alt_f4 / wm_close / taskkill（GUI 不显示，手动编辑）
