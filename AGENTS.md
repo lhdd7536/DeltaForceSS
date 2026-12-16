@@ -290,5 +290,6 @@ taskkill //f //pid <进程ID>
 | v3.10 | `17d71ca` | 适配 S11 游戏模式选择界面：步骤 6 烽火地带坐标改为 (530, 814)（GUI 默认值与 `data/accounts.yaml` 同步） |
 | v3.13 | `a9f8626` | 适配 S12 游戏模式选择界面：步骤 6 烽火地带坐标改为 (511, 835)（GUI 默认值与 `data/accounts.yaml` 同步） |
 | v3.14 | `baecc8a` | 按当前源码全量校对文档：重写 AGENTS.md、README/readme.en、补货与打包设计，新增 `docs/architecture.md`，归档补货实施计划，更新根目录 `补货流程`；无运行时行为变更；`README` 索引路径由 `readme.md` 统一为 `README.md` |
+| v3.15 | `e8337be` / `59e9e63` / `f5190d4` | 多账号登录链锚点化与前台校验、Tesseract 控制台抢前台修复、就绪即走等待优化；步骤6 改为 OCR 动态定位并只点击一次；锚点超时固定为 15/20/10 秒，移除 GUI 的 `wait_before_app` / `wait_before_space` 配置 |
 
-> 注：v3.13 的提交哈希在 `23c0fde`（“补记 v3.13 提交号”）中补记；本表的 `v3.13` 指功能提交 `a9f8626`。v3.14 仅文档整理，不创建 Git tag。
+> 注：v3.13 的提交哈希在 `23c0fde`（“补记 v3.13 提交号”）中补记；本表的 `v3.13` 指功能提交 `a9f8626`。v3.14 仅文档整理，不创建 Git tag。v3.15 的 tag 指向补记版本历史的文档提交，GitHub Release 资产为重建的 `DeltaForceSS-v3.15.zip`。
