@@ -25,6 +25,7 @@ import win32con
 # 先确保 utils 所在目录可导入（直接以脚本方式运行时也成立）
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.utils import project_root, load_yaml, load_ruamel, dump_yaml_rt
+from core.power_control import ShutdownController
 
 PROJECT_ROOT = project_root()
 
@@ -390,6 +391,10 @@ class MainWindow(tk.Tk):
         if self._is_multi_running():
             print('[单账号] 多账号模式正在运行，请先停止')
             return
+        if (self.account_panel is not None
+                and self.account_panel.power_blocks_other_work()):
+            print('[单账号] 自动关机预约或计划生效期间，请先取消后再启动')
+            return
 
         self.stop_event.clear()
         self.status_indicator.itemconfig(self._status_dot, fill='green')
@@ -498,6 +503,19 @@ class MainWindow(tk.Tk):
 
     def _on_close(self):
         """关闭窗口时清理"""
+        panel = getattr(self, 'account_panel', None)
+        if panel is not None and panel._power_snapshot().state in (
+                ShutdownController.SCHEDULING, ShutdownController.SCHEDULED):
+            if not messagebox.askokcancel(
+                    '自动关机仍将执行',
+                    'Windows 已接受或正在处理关机计划。关闭本程序不会取消系统关机，'
+                    '到点后电脑仍会自动关闭。\n\n'
+                    '如需取消，请选择“取消”，然后在控制面板点击“取消关机”。\n\n'
+                    '确定仍要关闭本程序吗？'):
+                return
+        if panel is not None:
+            panel._prepare_power_close()
+
         # 先注销全局热键，避免关闭过程中误触
         self._unregister_global_hotkey()
 

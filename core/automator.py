@@ -32,6 +32,7 @@ from core.ocr import (
     best_match_item,
     time_to_seconds,
 )
+from core.round_report import ManufacturingReport
 
 
 class IncorrectPageError(Exception):
@@ -275,17 +276,24 @@ def _wait_for_dashboard(timeout=8.0, interval=0.45):
             return None
 
 
-def dash_page(skip_main_page_check=False):
+def dash_page(skip_main_page_check=False, department_states=None,
+              started_departments=None):
     """检测并处理四个部门，返回剩余时间列表。
 
     skip_main_page_check=True 表示调用方已确认仪表盘就绪（如 main() 的
     _wait_for_dashboard 命中），跳过重复的 is_main_page() 校验。
+    department_states 非 None 时，写入最后一次完整检查的 {部门: 原始状态}，
+    供结构化报告使用；返回值仍保持原有“可能缩短”的列表语义。
+    started_departments 非 None 时，写入本轮实际点击建造（启动制造）的部门集合。
     """
     def get_remain_times(dash_img):
         status = []
         for dep, coords in cs.departments_coords['dash_page'].items():
             status.append((dep, department_status(dash_img, coords, dep)))
         return status
+
+    if started_departments is not None:
+        started_departments.clear()
 
     if cs.debug_mode:
         cs.setup_output_directory(cs.OUTPUT_DIR)
@@ -364,8 +372,14 @@ def dash_page(skip_main_page_check=False):
         if not has_new_work:
             break
 
+    if started_departments is not None:
+        started_departments.update(processing_department)
+
     dash_img = screenshot('gray', 'department_status')
     status = get_remain_times(dash_img)
+    if department_states is not None:
+        department_states.clear()
+        department_states.update(dict(status))
     remain_times = []
     print(f'制造界面:')
     for dep, state in status:
@@ -462,6 +476,23 @@ def print_restart_info(remain_time):
     print(output)
 
 
+def _build_cycle_report(department_states, wait_list, department_order, captured_at,
+                        started_departments=()):
+    """把最终一次完整状态整理为带部门名和采样时刻的报告。"""
+    if not department_states:
+        if cs._global_stop_event is not None and cs._global_stop_event.is_set():
+            return ManufacturingReport.failed("stopped", "用户停止")
+        return ManufacturingReport.failed("incomplete", "未取得最终部门计时结果")
+    if set(department_states) != set(department_order):
+        return ManufacturingReport.failed(
+            "incomplete",
+            f"部门计时结果不完整（{len(department_states)}/{len(department_order)}）")
+    remaining = {dep: department_states[dep] for dep in department_order}
+    queued = {dep: bool(wait_list.get(dep)) for dep in department_order}
+    started = [dep for dep in department_order if dep in set(started_departments or ())]
+    return ManufacturingReport.ok(captured_at, remaining, queued, started)
+
+
 def main(stop_event=None, status_callback=None, single_cycle=False):
     """自动制造主循环
 
@@ -473,6 +504,10 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
 
     异常处理：IncorrectPageError 等待 30s 重试；其他异常在 single_cycle 或
     stop_event 存在时直接返回，否则 input() 等待回车退出（CLI 模式）。
+
+    返回 ManufacturingReport（历史调用方均忽略返回值）。单账号循环每轮继续
+    执行；多账号的 single_cycle 用返回值为需要更严格确认的后续动作（如自动
+    关机）判断本轮是否正常取得最终计时结果。原 status_callback 保持不变。
     """
     cs._global_stop_event = stop_event
 
@@ -485,7 +520,7 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
             # 短暂稳定（首次探测前的窗口还原时间），替代原先固定 1s
             if _interruptible_sleep(0.5):
                 print("用户手动停止")
-                return
+                return ManufacturingReport.failed("stopped", "用户停止")
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
 
             cs.set_screen_resolution()
@@ -495,11 +530,21 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
             ready = _wait_for_dashboard(8.0)
             if ready is None:
                 print("用户手动停止")
-                return
+                return ManufacturingReport.failed("stopped", "用户停止")
 
             cs.update_wait_list()
-            remain_times = dash_page(skip_main_page_check=bool(ready))
+            department_states = {}
+            started_departments = set()
+            remain_times = dash_page(
+                skip_main_page_check=bool(ready),
+                department_states=department_states,
+                started_departments=started_departments)
+            captured_at = datetime.now()
             cs.update_wait_list()
+            department_order = list(cs.departments_coords['dash_page'])
+            report = _build_cycle_report(
+                department_states, cs.wait_list, department_order, captured_at,
+                started_departments)
 
             # 报告状态
             if status_callback:
@@ -507,11 +552,13 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
 
             if single_cycle:
                 print('单次模式：完成一轮制造检测')
-                return
+                if stop_event is not None and stop_event.is_set():
+                    return ManufacturingReport.failed("stopped", "用户停止")
+                return report
 
             if _interruptible_sleep(3):
                 print("用户手动停止")
-                return
+                return ManufacturingReport.failed("stopped", "用户停止")
 
             remain_time = min(remain_times) if remain_times else 0
             remain_time += 30     # 30 sec buffer
@@ -522,26 +569,28 @@ def main(stop_event=None, status_callback=None, single_cycle=False):
             # 可中断休眠
             if _interruptible_sleep(remain_time):
                 print("用户手动停止")
-                return
+                return ManufacturingReport.failed("stopped", "用户停止")
         except IncorrectPageError as e:
             low_beep()
             print(f'界面异常: {e}')
             if single_cycle:
-                return
+                return ManufacturingReport.failed("exception", f"界面异常: {e}")
             if _interruptible_sleep(30):
                 print("用户手动停止")
-                return
+                return ManufacturingReport.failed("stopped", "用户停止")
             else:
                 print('等待 30 秒后自动重试...')
         except Exception as e:
             low_beep()
             print(e)
             if single_cycle:
-                return
+                return ManufacturingReport.failed("exception", str(e) or type(e).__name__)
             if stop_event is not None:
                 if status_callback:
                     status_callback([0, 0, 0, 0], {k: None for k in cs.wait_list})
-                return
+                return ManufacturingReport.failed("exception", str(e) or type(e).__name__)
             else:
                 input('程序异常, 按 *回车* 键退出')
-                return
+                return ManufacturingReport.failed("exception", str(e) or type(e).__name__)
+
+    return ManufacturingReport.failed("stopped", "用户停止")

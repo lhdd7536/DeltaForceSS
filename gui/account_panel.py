@@ -33,6 +33,7 @@ from core import replenishment
 from core import debug_capture
 from core import anchors
 from core import foreground_watch
+from core import power_control
 
 
 ACCOUNTS_FILE = os.path.join(PROJECT_ROOT, 'data', 'accounts.yaml')
@@ -88,6 +89,15 @@ class AccountPanel(ttk.Frame):
         self._max_retries = 3
         # 账号/完成时间被 GUI 修改后置位，预约监控据此重算下次执行时间
         self._schedule_dirty = False
+        # 下一轮制造完成后自动关机：一次性预约、系统计划与界面状态。
+        self._power = power_control.ShutdownController()
+        self._power_round_seq = 0
+        self._power_round_id = None
+        self._power_attempt_reports = {}
+        self._power_attempt_accounts = []
+        self._power_attempt_error = False
+        self._power_auto_closed = threading.Event()
+        self._power_cancel_running = False
 
         self.accounts = []
         self._load_accounts()
@@ -262,6 +272,19 @@ class AccountPanel(ttk.Frame):
 
         ttk.Button(ctrl_row2, text='手动补货',
                    command=self._start_replenish_cycle).pack(side=tk.LEFT, padx=(8, 0))
+
+        # ── 下一轮制造完成后自动关机（一次性预约，不写入配置） ──
+        ctrl_row3 = ttk.Frame(ctrl_frame)
+        ctrl_row3.pack(fill=tk.X, pady=(0, 2))
+        self._power_var = tk.BooleanVar(value=False)
+        self.power_check = ttk.Checkbutton(
+            ctrl_row3, text='下一轮制造完成后自动关机',
+            variable=self._power_var, command=self._on_power_toggle)
+        self.power_check.pack(side=tk.LEFT, padx=(0, 4))
+        self.power_status_label = ttk.Label(ctrl_row3, text='', foreground='gray')
+        self.power_status_label.pack(side=tk.LEFT, padx=(6, 4))
+        self.btn_cancel_shutdown = ttk.Button(
+            ctrl_row3, text='取消关机', command=self._cancel_power_shutdown)
 
         # ── WeGame 配置（按阶段分组，支持滚动） ──
         wg_outer = ttk.LabelFrame(self, text='WeGame 配置', padding=4)
@@ -522,11 +545,35 @@ class AccountPanel(ttk.Frame):
     def _is_monitoring(self):
         return self._schedule_thread is not None and self._schedule_thread.is_alive()
 
+    def _begin_power_round(self):
+        """开始一个新的逻辑轮；返回轮次 ID，被关机计划阻止时返回 None。"""
+        ctl = power_control.ShutdownController
+        state = self._power_snapshot().state
+        if state not in (ctl.IDLE, ctl.ARMED):
+            print(f'[关机] 当前状态（{state}）不允许启动新的制造轮')
+            return None
+        self._power_round_seq += 1
+        round_id = self._power_round_seq
+        bound = self._power.begin_round(round_id)
+        self._power_round_id = round_id
+        self._power_attempt_reports = {}
+        self._power_attempt_accounts = []
+        self._power_attempt_error = False
+        if bound:
+            print(f'[关机] 本轮已绑定关机预约（轮次 {round_id}），重试仍属于本轮')
+        return round_id
+
     # ── 循环执行（预约监控） ─────────────────────────────
 
     def _on_loop_toggle(self):
         """循环执行复选框切换：启动/停止预约监控"""
         if self.loop_var.get():
+            state = self._power_snapshot().state
+            ctl = power_control.ShutdownController
+            if state in (ctl.BOUND, ctl.SCHEDULING, ctl.SCHEDULED):
+                print('[关机] 已预约本轮结束后关机，不能继续开启下一轮预约监控')
+                self.loop_var.set(False)
+                return
             if self._is_running:
                 print('[多账号] 当前正在执行，预约将在本轮完成后生效')
                 return
@@ -557,6 +604,11 @@ class AccountPanel(ttk.Frame):
 
             print(f'[补货] 2:00 定时触发，检查调度状态...')
 
+            if (self._power_auto_closed.is_set()
+                    or self._power_snapshot().state != power_control.ShutdownController.IDLE):
+                print('[关机] 本轮已预约/已计划自动关机，跳过本次自动补货')
+                continue
+
             if self._is_running:
                 print('[补货] 制造进行中，等制造完成后补货')
                 self._replenish_after_cycle = True
@@ -567,7 +619,8 @@ class AccountPanel(ttk.Frame):
     def _schedule_monitor_thread(self):
         """预约监控：等待 → 弹窗确认 → 启动一轮 → 重复"""
         try:
-            while self.loop_var.get() and not self._user_stop:
+            while (self.loop_var.get() and not self._user_stop
+                   and not self._power_auto_closed.is_set()):
                 self._load_accounts()
                 accounts = [a for a in self.accounts if a.get('enabled', True)]
                 if not accounts:
@@ -586,7 +639,8 @@ class AccountPanel(ttk.Frame):
                     interval = 0.5
                     waited = 0
                     while waited < remaining:
-                        if self._user_stop or not self.loop_var.get():
+                        if (self._user_stop or not self.loop_var.get()
+                                or self._power_auto_closed.is_set()):
                             return
                         if self._schedule_dirty:
                             break
@@ -600,7 +654,8 @@ class AccountPanel(ttk.Frame):
                 elif remaining > 0:
                     jitter_sleep(1)
 
-                if self._user_stop or not self.loop_var.get():
+                if (self._user_stop or not self.loop_var.get()
+                        or self._power_auto_closed.is_set()):
                     return
 
                 # 弹窗确认（auto_run_until_hour 之前自动执行，不弹窗）
@@ -615,7 +670,8 @@ class AccountPanel(ttk.Frame):
 
                 # 等待本轮制造完成
                 while self._is_running:
-                    if self._user_stop or not self.loop_var.get():
+                    if (self._user_stop or not self.loop_var.get()
+                            or self._power_auto_closed.is_set()):
                         return
                     jitter_sleep(1)
 
@@ -658,6 +714,12 @@ class AccountPanel(ttk.Frame):
         """启动预约监控线程"""
         if self._is_monitoring:
             return
+        if self._power_snapshot().state not in (
+                power_control.ShutdownController.IDLE,
+                power_control.ShutdownController.ARMED):
+            print('[关机] 当前关机状态不允许启动预约监控')
+            return
+        self._power_auto_closed.clear()
         self._user_stop = False
         self.stop_event.clear()
         self._schedule_dirty = False
@@ -680,13 +742,24 @@ class AccountPanel(ttk.Frame):
 
     # ── 手动启动 ─────────────────────────────────────────
 
-    def _start_one_cycle(self):
-        """内部启动一轮制造（被预约监控调用）"""
-        self._user_stop = False
-        self.stop_event.clear()
+    def _start_one_cycle(self, round_id=None):
+        """内部启动一轮制造（被预约监控调用）。重试传入原 round_id，不重新绑定。"""
+        is_new_round = round_id is None
+        if is_new_round:
+            if self._power_auto_closed.is_set():
+                print('[关机] 上一轮已终结自动任务，不再自动开始下一轮')
+                return False
+            round_id = self._begin_power_round()
+            if round_id is None:
+                return False
+        self._power_round_id = round_id
+        if is_new_round:
+            self._user_stop = False
+            self.stop_event.clear()
         self._set_ui_running(True)
         self.scheduler_thread = threading.Thread(target=self._run_one_cycle, daemon=True)
         self.scheduler_thread.start()
+        return True
 
     def _start_scheduler(self):
         """手动启动全部：立即执行一轮，停止预约监控"""
@@ -698,6 +771,11 @@ class AccountPanel(ttk.Frame):
         if not self.accounts:
             messagebox.showinfo('提示', '请先添加账号')
             return
+        if self._power_snapshot().state not in (
+                power_control.ShutdownController.IDLE,
+                power_control.ShutdownController.ARMED):
+            print('[关机] 当前关机状态禁止启动新的制造轮')
+            return
 
         # 保存当前配置
         self._save_wg_config()
@@ -705,6 +783,10 @@ class AccountPanel(ttk.Frame):
         if self._is_monitoring:
             self.loop_var.set(False)
 
+        self._power_auto_closed.clear()
+        round_id = self._begin_power_round()
+        if round_id is None:
+            return
         self._user_stop = False
         self.stop_event.clear()
         self._set_ui_running(True)
@@ -724,8 +806,14 @@ class AccountPanel(ttk.Frame):
         self.status_label.config(text='正在停止...', foreground='orange')
 
     def _set_ui_running(self, running):
-        state = tk.DISABLED if running else tk.NORMAL
-        self.btn_start.config(state=state)
+        self._refresh_power_ui()
+        if running:
+            self.btn_start.config(state=tk.DISABLED)
+        else:
+            can_start = self._power_snapshot().state in (
+                power_control.ShutdownController.IDLE,
+                power_control.ShutdownController.ARMED)
+            self.btn_start.config(state=tk.NORMAL if can_start else tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL if running else tk.DISABLED)
 
     def _login_and_navigate(self, account, wg_cfg, skip_step9=False):
@@ -1215,7 +1303,136 @@ class AccountPanel(ttk.Frame):
             next_dt = datetime.fromtimestamp(self.next_cycle_time)
             next_str = next_dt.strftime('%H:%M:%S')
         self.next_cycle_label.config(text=f'下次执行: {next_str}' if next_str else '')
+        self._refresh_power_ui()
         self.after(1000, self._poll_next_cycle)
+
+    # ── 下一轮制造完成后自动关机（界面胶水） ────────────
+
+    def _power_snapshot(self):
+        return self._power.snapshot()
+
+    def power_blocks_other_work(self):
+        """单账号启动等入口在预约等待/已订阅关机时禁止启动。"""
+        return self._power_snapshot().state != power_control.ShutdownController.IDLE
+
+    def _prepare_power_close(self):
+        """关闭窗口前阻止迟到结果；已经交给 Windows 的计划明确保留。"""
+        before = self._power_snapshot().state
+        self._power_auto_closed.set()
+        self._power.close()
+        after = self._power_snapshot()
+        if after.state == power_control.ShutdownController.SCHEDULED:
+            print('[关机] 关闭程序不会取消已建立的 Windows 关机计划；'
+                  '如需撤销必须在关闭前点击“取消关机”')
+        elif before in (power_control.ShutdownController.ARMED,
+                        power_control.ShutdownController.BOUND):
+            print('[关机] 程序关闭，尚未提交给 Windows 的预约已撤销')
+
+    def _refresh_power_ui(self):
+        """主线程刷新；只读控制器快照，不执行任何系统命令。"""
+        snap = self._power_snapshot()
+        state = snap.state
+        ctl = power_control.ShutdownController
+        self._power_var.set(state in (ctl.ARMED, ctl.BOUND))
+        self.power_check.config(
+            state=tk.DISABLED if state in (ctl.SCHEDULING, ctl.SCHEDULED) else tk.NORMAL)
+
+        if state == ctl.ARMED:
+            self.power_status_label.config(text='等待下一轮开始', foreground='blue')
+        elif state == ctl.BOUND:
+            self.power_status_label.config(text='已预约本轮：运行结束后 5 分钟关机', foreground='blue')
+        elif state == ctl.SCHEDULING:
+            self.power_status_label.config(text='正在向 Windows 提交关机计划...', foreground='orange')
+        elif state == ctl.SCHEDULED and snap.target is not None:
+            now = datetime.now()
+            seconds = max(0, int((snap.target - now).total_seconds()))
+            if seconds <= 0:
+                remain = '即将关机'
+            else:
+                hours, rest = divmod(seconds, 3600)
+                minutes = rest // 60
+                remain = f'剩余 {hours} 小时 {minutes} 分钟' if hours else f'剩余 {minutes} 分钟'
+            date_str = snap.target.strftime('%m-%d %H:%M')
+            self.power_status_label.config(
+                text=f'已计划关机: {date_str}（{remain}）', foreground='red')
+        else:
+            self.power_status_label.config(text='', foreground='gray')
+
+        if state == ctl.SCHEDULED:
+            if self.btn_cancel_shutdown.winfo_manager() != 'pack':
+                self.btn_cancel_shutdown.pack(side=tk.LEFT, padx=(4, 0))
+            self.btn_cancel_shutdown.config(
+                state=tk.DISABLED if self._power_cancel_running else tk.NORMAL)
+        else:
+            if self.btn_cancel_shutdown.winfo_manager() == 'pack':
+                self.btn_cancel_shutdown.pack_forget()
+
+        # 运行中的启停状态由 _set_ui_running 管理；空闲时按预约状态禁用启动。
+        if not self._is_running:
+            can_start = state in (ctl.IDLE, ctl.ARMED)
+            self.btn_start.config(state=tk.NORMAL if can_start else tk.DISABLED)
+
+    def _on_power_toggle(self):
+        want = self._power_var.get()
+        ctl = power_control.ShutdownController
+        if want:
+            if self._power.arm_next_round():
+                print('[关机] 已预约：下一轮多账号任务结束后 5 分钟自动关机')
+            else:
+                print(f'[关机] 当前状态（{self._power_snapshot().state}）不能新增预约')
+        else:
+            state = self._power_snapshot().state
+            if state in (ctl.ARMED, ctl.BOUND):
+                if self._power.cancel_reservation():
+                    print('[关机] 已撤销尚未提交给 Windows 的预约')
+                    if state == ctl.BOUND:
+                        print('[关机] 本轮继续执行，但结束后不再自动关机')
+            elif state in (ctl.SCHEDULING, ctl.SCHEDULED):
+                print('[关机] 计划已交给 Windows 或正在提交，请使用“取消关机”')
+        self._refresh_power_ui()
+
+    def _cancel_power_shutdown(self):
+        snap = self._power_snapshot()
+        if self._power_cancel_running:
+            return
+        if snap.state != power_control.ShutdownController.SCHEDULED:
+            self._refresh_power_ui()
+            return
+        self._power_cancel_running = True
+        self._refresh_power_ui()
+        print('[关机] 正在取消 Windows 关机计划...')
+
+        def worker():
+            result = self._power.cancel_shutdown()
+            self.after(0, lambda r=result: self._on_power_cancel_finished(r))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_power_cancel_finished(self, result):
+        self._power_cancel_running = False
+        if result.ok:
+            print('[关机] Windows 关机计划已取消')
+            self.status_label.config(text='已取消自动关机', foreground='gray')
+        else:
+            print(f'[关机] 取消失败，关机计划可能仍生效：{result.message}')
+            messagebox.showerror(
+                '取消关机失败',
+                'Windows 未确认取消关机，计划可能仍然生效。\n\n'
+                f'{result.message}\n\n请立即保存工作，并可再次尝试取消。')
+        self._refresh_power_ui()
+
+    def _on_power_result_ui(self, result):
+        """一轮终结且关机决策完成后，回主线程收尾界面。"""
+        self.loop_var.set(False)
+        with self._schedule_lock:
+            self._schedule_thread = None
+        self._on_scheduler_stopped()
+        if result.scheduled:
+            when = f'{result.target:%H:%M}' if result.target else '稍后'
+            self.status_label.config(text=f'已计划 {when} 自动关机', foreground='red')
+        else:
+            print(f'[关机] 未安排关机：{result.message}')
+            self.status_label.config(text='自动关机未生效', foreground='orange')
 
     def _confirm_next_cycle(self):
         """在主线程弹窗确认是否继续下一轮循环"""
@@ -1251,9 +1468,13 @@ class AccountPanel(ttk.Frame):
 
     def _run_one_cycle(self):
         """在工作线程中运行一轮多账号制造，遍历所有已启用账号后结束"""
+        self._power_attempt_reports = {}
+        self._power_attempt_accounts = []
+        self._power_attempt_error = False
         try:
             self._load_accounts()
             accounts = [a for a in self.accounts if a.get('enabled', True)]
+            self._power_attempt_accounts = list(accounts)
             wg_cfg = self.wegame_cfg
 
             if not accounts:
@@ -1263,7 +1484,7 @@ class AccountPanel(ttk.Frame):
             self._cycle_has_failure = False
             self._start_foreground_watch()
 
-            for account in accounts:
+            for account_index, account in enumerate(accounts):
                 if self._user_stop:
                     print('[多账号] 用户已停止')
                     return
@@ -1320,13 +1541,15 @@ class AccountPanel(ttk.Frame):
 
                 import main as auto_module
                 try:
-                    auto_module.main(
+                    report = auto_module.main(
                         stop_event=self.stop_event,
                         status_callback=_capture_callback,
                         single_cycle=True
                     )
+                    self._power_attempt_reports[account_index] = report
                 except Exception as e:
                     print(f'{name}: 制造异常: {e}')
+                    self._power_attempt_error = True
 
                 # 计算预计完成时间（取各部门最短剩余时间；下标 0 为 tech，予以排除）
                 valid_times = [t for t in latest_remain_times[1:] if t > 0]
@@ -1390,6 +1613,7 @@ class AccountPanel(ttk.Frame):
         except Exception as e:
             print(f'[多账号] 调度异常: {e}')
             self._cycle_has_failure = True
+            self._power_attempt_error = True
         finally:
             self._stop_foreground_watch()
             # 预约模式下：有账号失败则自动重试（最多 _max_retries 次）
@@ -1400,17 +1624,60 @@ class AccountPanel(ttk.Frame):
                     print(f'[多账号] 有账号失败，自动重试第 {self._retry_count}/{self._max_retries} 轮...')
                     self.after(0, lambda: self.status_label.config(
                         text=f'自动重试 {self._retry_count}/{self._max_retries}', foreground='orange'))
-                    self._start_one_cycle()
+                    self._start_one_cycle(round_id=self._power_round_id)
                     return
                 else:
                     print(f'[多账号] 重试 {self._max_retries} 次后仍有失败，停止重试')
             else:
                 self._retry_count = 0
+
+            # 只在这条重试链真正终结时结算一次。绑定本轮时，无论结算结果
+            # 如何都不再启动下一轮或补货；未绑定/已撤销则完全沿用原流程。
+            success = (not self._cycle_has_failure and not self._power_attempt_error
+                       and not self._user_stop)
+            if success:
+                worker = getattr(self.main_window, 'worker_thread', None)
+                if worker is not None and worker.is_alive():
+                    print('[关机] 单账号任务仍在运行，无法确认可以安全关机')
+                    success = False
+            problems = []
+            for index, acc in enumerate(self._power_attempt_accounts):
+                name = acc.get('name', '未知')
+                report = self._power_attempt_reports.get(index)
+                status = getattr(report, 'status', None)
+                started = '、'.join(getattr(report, 'started', ()) or ()) or '无'
+                if status == 'ok':
+                    print(f'[关机] {name}: 制造步骤正常（本轮启动: {started}）')
+                else:
+                    why = getattr(report, 'reason', '') or '无结果'
+                    print(f'[关机] {name}: 制造步骤未正常完成（{why}），本轮不安排关机')
+                    problems.append(f'{name}: {why}')
+            if problems:
+                success = False
+            power_result = self._power.finish_round(
+                self._power_round_id, success=success,
+                reason='；'.join(problems))
+            if power_result.handled:
+                self._power_auto_closed.set()
+                self._replenish_after_cycle = False
+                if power_result.scheduled:
+                    print(f'[关机] 本轮运行已结束，Windows 已接受关机计划：'
+                          f'{power_result.target:%Y-%m-%d %H:%M:%S}（结束时间 + 5 分钟）')
+                else:
+                    print(f'[关机] 未安排关机：{power_result.message}')
+                self.after(0, lambda r=power_result: self._on_power_result_ui(r))
+                return
+
             # 制造完成后检查是否有补货待执行
             if self._replenish_after_cycle:
                 self._replenish_after_cycle = False
-                print('[补货] 制造循环结束，开始执行补货循环')
-                self._run_replenish_cycle()
+                if (self._power_auto_closed.is_set()
+                        or self._power_snapshot().state != power_control.ShutdownController.IDLE):
+                    print('[补货] 已预约自动关机，跳过本轮结束后的补货')
+                    self.after(0, self._on_scheduler_stopped)
+                else:
+                    print('[补货] 制造循环结束，开始执行补货循环')
+                    self._run_replenish_cycle()
             else:
                 self.after(0, self._on_scheduler_stopped)
 
@@ -1418,6 +1685,10 @@ class AccountPanel(ttk.Frame):
         """启动补货循环"""
         if self._is_running:
             return
+        if self._power_snapshot().state != power_control.ShutdownController.IDLE:
+            print('[关机] 自动关机预约/计划生效期间不启动补货')
+            return
+        self._power_auto_closed.clear()
         self._user_stop = False
         self.stop_event.clear()
         self._set_ui_running(True)

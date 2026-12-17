@@ -27,13 +27,15 @@ core/                     业务核心（不依赖 tkinter）
   debug_capture.py        独立调试截图捕获（开关/会话目录/清单；已接入登录链 8 个关键点）
   anchors.py              登录链画面锚点（模板/ROI/OCR 语义锚点；不负责等待与输入）
   foreground_watch.py     登录链前台切换事件监听（WinEventHook → foreground_events.jsonl）
+  round_report.py         单轮制造的严格结果与关机确定性评估（不依赖截图/OCR）
+  power_control.py        一次性关机预约状态机、目标计算、Windows shutdown.exe 后端
   tesseract_runtime.py    pytesseract 子进程 CREATE_NO_WINDOW 补丁（防止隐藏控制台抢前台）
   utils.py                路径、抖动、YAML 读写、Tesseract 定位、点击原语
 assets/anchors/           登录链锚点灰度模板来源（PNG，源图裁剪；随 PyInstaller 打包）
 gui/
   app.py                  GUI 启动入口
   main_window.py          主窗口、单账号页、全局热键、日志重定向
-  account_panel.py        多账号页：账号/WeGame 配置、调度、补货、重试
+  account_panel.py        多账号页：账号/WeGame 配置、调度、补货、重试、自动关机接线
 main.py                   单账号命令入口（从 core.automator 重导出 main）+ 调试函数
 packaging/runtime_hook.py PyInstaller 运行时钩子（Tcl/Tk 路径）
 config.yaml               物品表、制造/补货坐标、OCR 配置
@@ -209,6 +211,7 @@ docs/                     架构、设计与归档文档
 - `_capture_callback(remain_times, wait_list)`：保存到闭包变量并 `main_window.status_queue.put((remain_times, wait_list))`。`MainWindow._poll_loop` 只消费 `None` 哨兵，元组会被取出丢弃；完成时间计算不依赖队列，而依赖闭包变量。
 - 调用 `auto_module.main(stop_event=self.stop_event, status_callback=_capture_callback, single_cycle=True)`；`main` 内部异常自己吞掉，调用处的 `except` 只打印。
 - 计算：`valid_times = [t for t in latest_remain_times[1:] if t > 0]`，`min_remain = min(valid_times)` 或 0。`> 0` → `estimated_end = (datetime.now() + timedelta(seconds=min_remain)).strftime('%H:%M')`；否则 `'—'`。每个账号处理完即 `_save_accounts()` 并刷新账号列表。
+- `main(single_cycle=True)` 另返回 `core.round_report.ManufacturingReport`：记录最终一次仪表盘检查的准确时间、按部门名映射的原始状态、最终队列是否非空、以及本轮启动制造的部门；停止、异常、部门缺失或结果不完整返回失败状态。完整状态由 `dash_page(..., department_states=...)` 在最终检查时直接提供，不能用会省略“空闲且无队列”部门的 `remain_times` 反推。该报告**只用于日志与诊断**（逐账号打印制造步骤是否正常、本轮启动过哪些部门），不参与关机时刻计算，也不替换上面的 `estimated_end` 计算、不改变原有回调。
 - **固定排除下标 0（按设计是 tech）**；若 `dash_page()` 返回列表因空队列部门被省略而缩短，下标会与部门错位（已知限制，见第 9 节）。
 - 回调未发生（如 `IncorrectPageError`/异常）时 `latest_remain_times` 保持 `[0,0,0,0]` → 写 `'—'`；回调发生但 `dash_page()` 返回缩短列表或 `[]`（如空队列部门被省略、提前停止）时，`[1:]` 可能为空（→ `'—'`）或错位取到其他部门的秒数（→ 写错时间）。这两种情况都**不会**置 `_cycle_has_failure`。
 
@@ -232,7 +235,7 @@ docs/                     架构、设计与归档文档
 `_run_one_cycle` 的 `finally`：
 
 - 失败且 `_is_monitoring`、`loop_var.get()`、`not _user_stop`：`_retry_count += 1`；`<= 3` 时打印并在 finally 内启动新的 `_start_one_cycle()` 线程后 `return`（**本轮不执行 `_replenish_after_cycle`**，留给重试轮的 finally）；超过 3 次只打印“停止重试”，不清零。只有进入 `else` 分支（无失败，或未处于预约重试条件：非监控、未勾选循环执行、已停止）才把 `_retry_count` 清零。
-- 补货标记：`if self._replenish_after_cycle:` 清标志，并在**当前线程内直接** `_run_replenish_cycle()`（其 finally 会调用 `_on_scheduler_stopped`）；否则 `after(0, _on_scheduler_stopped)`。
+- 补货标记：`if self._replenish_after_cycle:` 清标志，并在**当前线程内直接** `_run_replenish_cycle()`（其 finally 会调用 `_on_scheduler_stopped`）；否则 `after(0, _on_scheduler_stopped)`。若本轮绑定了自动关机且已终结，则在补货判断前 `return`；若只是 `armed`（勾选时当前轮已在运行），补货标记也会被消费并跳过（见 3.8）。
 - 重试只发生在预约模式（`_is_monitoring` 且 `loop_var` 为真）；“启动全部”手动一轮不重试。
 
 ### 3.6 预约调度（“循环执行”）
@@ -241,7 +244,7 @@ docs/                     架构、设计与归档文档
   - 勾选时若 `_is_running`（`scheduler_thread` 存活，正在执行一轮制造/补货）→ 只打印“预约将在本轮完成后生效”并返回，**不会启动监控**，之后也不会自动补启；需要等本轮结束后取消再重新勾选。
   - 若已在监控则返回；否则 `_start_schedule_monitor()`：`_user_stop=False`、`stop_event.clear()`、`_schedule_dirty=False`，起 `_schedule_thread`，并在没有存活 watchdog 时起 watchdog。
   - 取消勾选 → `_stop_schedule_monitor()`：仅打印并置 `_schedule_thread=None`；不置 `_user_stop`，**不影响已启动的 watchdog**。
-- `_schedule_monitor_thread()` 循环（`while loop_var and not _user_stop`）：
+- `_schedule_monitor_thread()` 循环（`while loop_var and not _user_stop and not _power_auto_closed`；各等待/启动检查点也检查该事件）：
   1. `_load_accounts()` 重读 `data/accounts.yaml`（会丢弃尚未保存的 WeGame 界面修改）；取启用账号；为空则打印并 `break`。
   2. `_calc_next_cycle_time(accounts)`：`_get_next_run_time()` 取每个启用账号的 `estimated_end`（跳过空/`'—'`/无法解析），取“今天该 HH:MM”中的最晚值，`+1 分钟`；若 `<= now` 则 `+1 天`；全部无效返回 `None`，此时降级为 `time.time() + int(wegame_cfg.get('loop_interval', 28800))`。
   3. 设置 `next_cycle_time`（供 `_poll_next_cycle()` 每 1s 刷新“下次执行: HH:MM:SS”）。`remaining > 1` 时每约 0.5s 检查 `_user_stop`、`loop_var`、`_schedule_dirty`；若 dirty 被置位（GUI 保存账号/完成时间/启停等）则清标志并 `continue` 重算。`_schedule_dirty` 只在**等待期间**被消费；监控线程正在等本轮结束时不会被重算。
@@ -251,7 +254,8 @@ docs/                     架构、设计与归档文档
 - 交互注意：
   - `_start_scheduler()`（点“启动全部”）会取消正在等待的预约监控（`loop_var.set(False)`）并立即跑一轮；若监控线程尚在收尾，未等待其 join。
   - `_stop_scheduler()`（“停止”按钮或 F8 停止多账号）只置 `_user_stop=True` 和 `stop_event`，不清 `loop_var`。预约等待期间 `_set_ui_running` 未调用，**“停止”按钮处于禁用状态**。
-  - `MainWindow._is_multi_running` 只判断 `account_panel._is_running`（正在执行的一轮），所以**仅预约等待时**：F8 不会停止预约，而会启动单账号；`_start_automation` 也只拒绝正在执行的多账号轮次。
+   - `MainWindow._is_multi_running` 只判断 `account_panel._is_running`（正在执行的一轮），所以**仅预约等待时**：F8 不会停止预约，而会尝试启动单账号；若自动关机处于 `armed`/`bound`/`scheduled`，`_start_automation` 会阻止该启动。原有关闭/看门狗等交互仍按本节及第 9 节。
+   - 勾选时若关机已绑定本轮或已计划关机，“循环执行”会被拒绝并恢复未勾选；绑定轮成功/失败终结后监控停止（`loop_var=False`、`_schedule_thread=None`），需要用户重新勾选才能恢复。已 `armed` 时允许启动预约监控，到点的新一轮就是被预约的下一轮。
 
 ### 3.7 账号编辑与完成时间
 
@@ -262,11 +266,24 @@ docs/                     架构、设计与归档文档
 - GUI“保存配置”/“启动全部”使用内存中的 `self.accounts`；若运行期间在外部手改了 `accounts.yaml`，之后保存/启动会覆盖外部修改。`_schedule_monitor_thread` 每轮开头又会重读文件；未保存的界面修改可能被丢弃。
 - 完成时间可手动填写，用于当前排程；**每轮实际运行后会被自动重算覆盖**（见 3.3）。调度与失败判定都会跳过 `'—'`、空值和非法值。
 
+### 3.8 下一轮制造完成后自动关机
+
+- “控制面板”新增一次性复选框“下一轮制造完成后自动关机”、状态文字和仅系统已接受计划时出现的“取消关机”按钮。勾选状态不写入 YAML；程序退出后也不会恢复。
+- 控制器在 `core/power_control.py`，不依赖 tkinter；Windows 后端只调用 `shutdown.exe` 参数数组。逻辑状态为 `idle → armed → bound → scheduling → scheduled`。`armed` 只等待**勾选后新开始**的多账号逻辑轮：已在运行的一轮不追溯绑定。`round_id` 标识一轮，自动重试原样沿用，不重新绑定；旧结果、取消后重新勾选及重复提交均不能产生第二个计划。
+- 勾选后至终结，单账号启动、手动补货和自动补货被阻止；预约监控仍可开始被预约的那一轮。该轮终结并完成关机决策后停止“循环执行”监控、清掉 `_replenish_after_cycle`，不再启动下一轮或补货。绑定轮期间取消勾选只撤销关机意图，不打断本轮；此时按原流程继续下一轮。取消后重新勾选只影响再下一轮。
+- 只在重试链最终终结时调用一次 `finish_round()`。要求本轮无 `_cycle_has_failure`/外层异常/停止、单账号 worker 不在运行，且所有启用账号的制造步骤都返回 `status == 'ok'`；任一账号页面检测失败/异常/被停止时记录原因并禁止关机。
+- **关机时刻只看本次运行结束时间 + 5 分钟**：不再用任何账号/部门的制造计时。`finish_round()` 在 `_run_one_cycle` 的 finally 里（最后一个账号处理完、`exit_wegame()` 之后）以当时时刻为锚，`plan_shutdown(now)` 返回 `now + GRACE_SECONDS(300)`，再由 Windows 从执行命令起倒计时 300 秒（`MIN_NOTICE_SECONDS=60` 只作兜底）。即“本轮跑完 → 再等 5 分钟 → 关机”。这解决了 2026-12-17 把 5 分钟轮次算成 17:53 关机的问题：当时旧实现把轮前遗留的 6 小时技术中心计时当成了本轮完成时间。
+- 是否关机仍看本轮是否正常跑完：`_cycle_has_failure`、外层异常、单账号 worker 仍在跑、用户停止，或任一账号的制造步骤返回非 `ok`（页面检测失败/异常/被停止）时**不关机**。是否启动过制造、各账号剩余时间多少都不再影响结果；这些数据只进入日志（`[关机] <账号>: 制造步骤正常（本轮启动: …）`）。
+- `scheduling` 时主线程读快照不等待系统调用；提交和撤销用独立操作锁串行。仅 `shutdown.exe` 退出码 0 才进入 `scheduled`。命令为 `/s /t <秒> /f /d p:0:0 /c <提示>`：到期会强制关闭其他程序，可能丢失未保存内容；至少留 60 秒提示时间。失败、系统已有其他计划或策略拒绝时清回 `idle`并提示，不做其他关机兜底。
+- `scheduled` 后禁用新制造/补货；“取消关机”在后台线程调用 `/a`，成功才清回 `idle`，失败保留该状态和原目标。只撤销本控制器成功建立的计划；重启后的新进程不会接管旧计划，也不会贸然对未知计划发 `/a`。已经提交给 Windows 的计划在程序正常关闭或崩溃后仍会执行。
+- 关闭窗口前先询问：若已有/正在提交系统计划，关闭不会取消它；控制器 `close()` 会清除尚未提交的 `armed`/`bound`，并阻止迟到回调再预约，但保留已接受的系统计划。成功或失败后 `_power_auto_closed` 让当前监控/看门狗退出；用户重新点“启动全部”或重新勾选“循环执行”会为该新动作清除该标志。
+
 ## 4. 自动补货
 
 ### 4.1 触发与线程
 
 - `_start_scheduler()` 每次都会新建并启动一个 `_replenish_watchdog` 守护线程；`_start_schedule_monitor()` 仅在当前没有存活 watchdog 时启动一个。只打开 GUI、不点“启动全部”/不勾“循环执行”时**没有**看门狗。
+- 自动补货检查前要求关机控制器为 `idle` 且 `_power_auto_closed` 未置位；`armed`/`bound`/`scheduled` 或绑定轮终结后均跳过，不设置 `_replenish_after_cycle`。手动“手动补货”同样要求 `idle`，显式新动作会清除 `_power_auto_closed`。成功取消关机不会自动恢复已停止的预约监控或补货。
 - 看门狗循环（`while not _user_stop`）：取当前时间，构造下一个本地 `02:00`（若当前时间已过今天 02:00 则 +1 天）；`_wait_check((next_2am - now).total_seconds())` 可中断等待（每段约 0.5s，检查 `_user_stop`，**不读 `stop_event`**）；醒来后重新从 `user_config.yaml` 读取 `auto_replenish.enabled`，为假则打印跳过并继续下一天。
 - 到点后若 `_is_running`（正在跑一轮制造或补货）：只置 `_replenish_after_cycle=True`；否则立即 `_start_replenish_cycle()`。没有旧设计中的“3 点前/后有预约”判断，也不读取 `next_cycle_time`。
 - 手动“手动补货”按钮 → `_start_replenish_cycle()`：若 `_is_running` 则静默返回；不检查单账号 worker、不检查 `auto_replenish.enabled`、不停止预约监控；重置 `_user_stop/stop_event`，启动 `scheduler_thread` 执行 `_run_replenish_cycle`。
@@ -372,10 +389,11 @@ docs/                     架构、设计与归档文档
 | 多账号 `AccountPanel.scheduler_thread`（daemon） | “启动全部”、预约到点、手动补货、重试 | `_user_stop=True` 且 `stop_event.set()`；`_wait_check` 与 `main` 返回；关闭窗口时仅在 `_is_running` 真时 join 3s |
 | 预约监控 `_schedule_thread`（daemon） | 勾选“循环执行” | `loop_var=False` 或 `_user_stop=True`；线程自行退出；`_stop_schedule_monitor` 仅置引用为 None，**不 join**；关闭窗口**未显式停止** |
 | 补货看门狗 `_replenish_watchdog_thread`（daemon） | “启动全部”每次新建；勾选“循环执行”且当前无存活看门狗时新建 | 仅 `_user_stop=True` 令 `_wait_check` 返回；取消“循环执行”**不会**停止它；关闭窗口**未显式停止** |
+| 关机取消 `threading.Thread`（daemon） | 点击“取消关机” | 仅调用一次串行化的 `shutdown.exe /a`，结束后把结果交回 Tk 主线程；无独立停止机制 |
 
 - `stop_event`（单账号/多账号 main 共用）：`_interruptible_sleep` 读取，供 `automator` 使用。
 - `_user_stop`（`AccountPanel` 实例）：`_wait_check`、`_login_and_navigate`、`_run_one_cycle`、`_run_replenish_cycle`、看门狗检查。`_start_scheduler`/`_start_one_cycle`/`_start_replenish_cycle`/`_start_schedule_monitor` 会把它重置为 `False`。
-- 关闭窗口 `_on_close`：注销热键 → 若单账号 worker 存活则 set + join 3s → 仅当 `account_panel._is_running` 为真时 `_stop_scheduler()` 并 join `scheduler_thread` 3s → 恢复 stdout/stderr → `destroy()`。未停止预约监控线程、看门狗，也未清 `loop_var`；它们为 daemon，随进程退出结束。
+- 关闭窗口 `_on_close`：若已有或正在提交系统关机计划则先确认“关闭程序不会取消它”；随后 `_prepare_power_close()` 阻止迟到结果并清除未提交的预约（已接受的计划保留）→ 注销热键 → 若单账号 worker 存活则 set + join 3s → 仅当 `account_panel._is_running` 为真时 `_stop_scheduler()` 并 join `scheduler_thread` 3s → 恢复 stdout/stderr → `destroy()`。未停止预约监控线程、看门狗，也未清 `loop_var`；它们为 daemon，随进程退出结束。
 - 日志：`gui/app.py` 在隐藏控制台（`sys.stdout` 为空）时把 stdout/stderr 重定向到按 `gui/app.py` 的 `__file__` 上两级计算的 `log/app.log`（`open(..., 'w')`，每次启动截断；源码模式即仓库根 `log/`）；`MainWindow.__init__` 构造完成后把 stdout/stderr 换成 `_StdoutRedirector`，之后所有 `print` 带时间戳进入 `log_queue`，由主线程每 100ms 追加到单账号页“运行日志”。多账号日志也输出到同一个日志框。`status_queue` 只把 `None` 当作单账号线程结束哨兵；多账号写入的元组被忽略。
 
 ## 7. 运行环境与资源定位
@@ -390,7 +408,7 @@ docs/                     架构、设计与归档文档
 
 ## 8. 测试与调试
 
-- `pytest tests`（或 `conda run -n deltaforce python -m pytest tests`）：7 个测试文件、60 个用例（2026-12-15 全部通过）：
+- `pytest tests`（或 `conda run -n deltaforce python -m pytest tests`）：9 个测试文件、107 个用例（2026-12-17 全部通过）：
   - `test_utils.py`：`calc_jitter`、编码回退、`project_root`、YAML 往返、`resolve_tesseract_path`、`click_at`；
   - `test_ocr.py`：`best_match_item`、`time_to_seconds`；
   - `test_account_panel.py`：`parse_end_time`（16 个参数化）+ 登录链 8 个捕获点的顺序 / 位于对应动作前（2 个参数化，覆盖 `skip_step9`）+ `login_07` 弹窗状态只按一次空格并先于 Tab + 锚点超时返回 None 并触发 timeout 调试捕获 + 前台不是游戏窗口时跳过大厅/弹窗判定 + OCR 期间前台被抢走时作废命中、重新置前并重试。
@@ -398,7 +416,9 @@ docs/                     架构、设计与归档文档
   - `test_debug_capture.py`：开关/环境变量优先级、全屏+区域裁剪+清单、region 裁剪、label 清理、抓屏失败不抛异常、`ensure_session_dir` 在首次截图前创建会话（不依赖真实屏幕）。
   - `test_foreground_watch.py`：事件记录字段与 `prev`、SHOW/HIDE 仅记录 WeGame/游戏顶层窗口、最小化/还原事件；直接调用 `_on_event`，不注册真实 WinEventHook、不依赖桌面。
   - `test_tesseract_runtime.py`：`subprocess_args` 带 `CREATE_NO_WINDOW` 且保留 SW_HIDE/管道设置、补丁幂等、`run/check_output` 代理同样带该标志、已有 creationflags 合并。
-- 测试不启动游戏、不需要真实桌面输入，但需要 Windows 与 `requirements.txt` 的完整依赖（`test_account_panel` 会导入 `gui.account_panel`，连带 tkinter/OpenCV/pyautogui/psutil/win32gui/wegame_switcher/replenishment）；`test_resolve_tesseract_missing_falls_back` 依赖本地存在被 `.gitignore` 的 `dist/Tesseract-OCR/tesseract.exe`，干净 clone 下会失败。没有调度、看门狗、配方保存、补货或 GUI 的测试。
+  - `test_power_control.py`：关机时刻 = 结束时刻 + 5 分钟、自定义冗余/最短提示、非法冗余与超范围拒绝、“不看制造计时”的参数约束、失败轮不提交并回传原因、`shutdown.exe` 参数与退出码/超时、一次性预约、当前轮不追溯、过期轮次、重试链终结前不提交、系统拒绝、取消成功/失败保留状态、关闭时清理未提交预约但保留已接受计划，以及系统调用进行中快照可读、提交和取消串行化。全部使用假后端，不执行真实关机。
+  - `test_automator.py` 另覆盖结构化报告保留部门/秒级时间/队列，区分停止、空结果与部门缺失；`main(single_cycle=True)` 在旧 `remain_times` 被省略/缩短时仍从完整状态生成报告；`dash_page` 只把本轮启动制造的部门记入 `started_departments`。
+- 测试不启动游戏、不需要真实桌面输入或执行真实关机，但需要 Windows 与 `requirements.txt` 的完整依赖（`test_account_panel` 会导入 `gui.account_panel`，连带 tkinter/OpenCV/pyautogui/psutil/win32gui/wegame_switcher/replenishment）；`test_resolve_tesseract_missing_falls_back` 依赖本地存在被 `.gitignore` 的 `dist/Tesseract-OCR/tesseract.exe`，干净 clone 下会失败。没有完整调度、看门狗、配方保存、补货或 Tk 界面的自动化测试；关机状态机与纯报告策略已单测，Tk 控件接线和真实 Windows 关机命令仍需人工冒烟验证。
 - 调试函数：`main.list_OCR_test(department, categories)`（需游戏窗口与列表页，OCR 列表物品）、`test1()`（枚举可见窗口）、`test2()`（校验配置并**真实消耗 `user_config.yaml` 中 tech 队列首项**，谨慎运行）。
 - `scripts/test_ocr_qty*.py`、`scripts/test_scan_full.py`：本地遗留的补货数量 OCR 实验脚本（`.gitignore` 未纳入版本控制），区域仍是旧的 `(1596, 775, 9, 17)`，仅作历史参考，不代表当前实现。
 - debug 模式：`user_config.yaml` 的 `debug_mode: true` 或 GUI 勾选（写回文件，生效时机见第 9 节）；每轮 `dash_page` 开始清空 `log/`。`screenshot()` 按 `{时间戳}_{hint}_original|_gray|_binary|_combinedBinary.png` 保存四张；`cropImage()` 保存 `{时间戳}_cropped_{x},{y},{w},{h}.png`；`is_main_page()` 失败图无论开关都会保存为 `{时间戳}_main_page_fail_full.png` 与 `{时间戳}_main_page_fail_region_{x},{y},{w},{h}.png`。源码模式下 `python main.py` 可直接看到控制台输出；GUI 中看日志面板。
@@ -427,6 +447,9 @@ docs/                     架构、设计与归档文档
 16. **未使用的配置/依赖**：`config.yaml` 的 `departments_coords.standard_screen` 与 `data/accounts.yaml` 的 `wegame.craft_start_wait` 代码不读取；`user_config.yaml` 的 `background_mode`、`auto_update_recipes` 已移除；`requirements.txt` 中 `beautifulsoup4` 为已删除 `daily_fetcher` 的遗留依赖；`Pillow` 被直接 import 但仅在依赖链中间接声明；`PyInstaller` 未列入 requirements；`build.spec` 头注释的 `conda run` 用法与 `build.bat` 实际调用不一致。
 17. **测试/构建前提**：`test_resolve_tesseract_missing_falls_back` 依赖未入库的 `dist/Tesseract-OCR`；`build.bat`/`build.spec` 硬编码 `D:\Anaconda3\envs\deltaforce`、`PROJECT_ROOT=os.getcwd()`（须从仓库根运行），并依赖 `dist/Tesseract-OCR` 存在；干净 clone 需自行准备 Tesseract 与 PyInstaller 才能构建或完整测试。
 18. **杂项**：GUI 窗口标题仍是 `v1.0`；`main.test2()` 会真实消耗队列；`scripts/` 为未入库的过时 OCR 实验脚本；`补货流程` 为根目录跟踪的速查笔记（已按当前实现更新，以 `config.yaml`/源码为准）。
+19. **自动关机的时刻口径**：关机目标 = 本轮多账号任务运行结束的时刻 + 5 分钟（固定常量 `GRACE_SECONDS=300`），**不再参考游戏内制造计时**，因此既不保证制造真的完成，也不等待制造完成——它会按计划关掉机器，游戏侧计时是否继续由游戏本身决定。Windows 策略或阻止关机的程序仍可能让关机失败；“系统已接受”不等于“已关机”。强制关闭参数 `/f` 可能丢失其他程序的未保存内容。
+20. **自动关机生命周期**：预约不是配置项，重启后不保留；已交给 Windows 的计划不依赖本进程，关闭/崩溃后仍执行。新进程不识别旧计划的归属，不能从 GUI 取消，也不会对未知计划调用 `/a`。取消成功只清理本控制器状态，不恢复已停止的预约监控、补货或后台任务。
+21. **自动关机范围**：仅多账号页，不适用于单账号循环；只认勾选后**新开始**的多账号逻辑轮，当前已运行的一轮不追溯。`armed` 会阻止单账号/手动补货，用户需先取消；若单账号在勾选前已运行，绑定轮终结时仍检测到它存活就不安排关机。失败/无制造等终结都会停止后续自动任务，需用户重新操作。
 
 ## 10. 文档索引与维护
 

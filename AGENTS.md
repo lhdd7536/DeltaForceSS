@@ -14,6 +14,7 @@ Delta Force 三角洲行动 自动化制造脚本。支持：
 1. **单账号制造** — 截图 → OCR 文字识别 → 模拟鼠标键盘操作，自动完成游戏内制造流程
 2. **多账号批量制造** — 通过 WeGame 账号切换，按顺序登录多个账号分别执行制造流程
 3. **每日自动补货** — 多账号模式下，钛合金/高级燃料固定每日 2:00 定时检查或手动触发补货
+4. **下一轮制造完成后自动关机** — 多账号控制面板一次性勾选；本轮运行结束后 5 分钟自动关机（不参考游戏内制造计时）
 
 另有：tkinter GUI（默认入口）、PyInstaller EXE 打包。
 
@@ -36,7 +37,7 @@ D:/Anaconda3/envs/deltaforce/python.exe gui/app.py
 
 GUI 基于 tkinter，包含：
 - **单账号**标签页：启动/停止、状态灯（红=停止/绿=运行/橙=正在停止）、调试模式勾选、快捷键提示、四部门制造配方只读下拉框、保存配方、运行日志（含“清空日志”）
-- **多账号**标签页：账号列表、控制面板（启动全部/停止、循环执行、循环间隔、自动执行至时、补货配置与手动补货）、WeGame 可滚动配置区
+- **多账号**标签页：账号列表、控制面板（启动全部/停止、循环执行、循环间隔、自动执行至时、补货配置与手动补货、下一轮制造完成后自动关机/取消关机）、WeGame 可滚动配置区
 - 多账号日志也输出到单账号页的日志框
 
 ### 后台 CLI 模式（仅调试用）
@@ -82,7 +83,7 @@ taskkill //f //pid <进程ID>
 
 ## 架构速查
 
-代码按职责收敛为 `core/` 包：`utils`（共享工具）、`config_store`（配置与全局状态）、`vision`（截图/图像）、`ocr`（识别/匹配）、`automator`（单账号业务流程）、`wegame_switcher`（WeGame 窗口与点击导航）、`replenishment`（补货）、`debug_capture`（独立调试截图捕获）、`anchors`（登录链模板/ROI/OCR 语义锚点）、`foreground_watch`（登录链前台切换事件监听）、`tesseract_runtime`（pytesseract 子进程无控制台补丁）。`assets/anchors/` 放锚点模板（PNG，由 `build.spec` 打进 `_internal/assets/anchors`）。`main.py` 为薄壳（重导出 `core.automator.main` 与蜂鸣/滚动/异常，另含调试函数和 CLI 入口），`gui/` 为界面，`tests/` 为 pytest，`scripts/` 为未入库的旧 OCR 实验，`packaging/` 为打包钩子。
+代码按职责收敛为 `core/` 包：`utils`（共享工具）、`config_store`（配置与全局状态）、`vision`（截图/图像）、`ocr`（识别/匹配）、`automator`（单账号业务流程）、`wegame_switcher`（WeGame 窗口与点击导航）、`replenishment`（补货）、`debug_capture`（独立调试截图捕获）、`anchors`（登录链模板/ROI/OCR 语义锚点）、`foreground_watch`（登录链前台切换事件监听）、`tesseract_runtime`（pytesseract 子进程无控制台补丁）、`round_report`（单轮制造的严格结果，不依赖截图/OCR）、`power_control`（自动关机目标计算、Windows `shutdown.exe` 后端与一次性预约状态机）。`assets/anchors/` 放锚点模板（PNG，由 `build.spec` 打进 `_internal/assets/anchors`）。`main.py` 为薄壳（重导出 `core.automator.main` 与蜂鸣/滚动/异常，另含调试函数和 CLI 入口），`gui/` 为界面，`tests/` 为 pytest，`scripts/` 为未入库的旧 OCR 实验，`packaging/` 为打包钩子。
 
 深入细节（每一步的返回值、边界、GUI 线程时序）见 [docs/architecture.md](docs/architecture.md)。以下是维护时最常踩到的要点。
 
@@ -119,18 +120,19 @@ taskkill //f //pid <进程ID>
 
 - **激活 WeGame** `activate_wegame()`：先最多 6 次（约 1s 间隔）按 `wegame.exe` 进程的可见窗口查找（优先标题含 wegame）→ 找到则 `bring_to_foreground`（成败均继续）+ 0.5s 返回句柄。找不到 → `exit_wegame()` 强杀 + 1s → 等 7s → 路径（配置值，空/不存在时 `_find_wegame_path()`：运行中进程 exe → Program Files 常见路径 → `C:\wegame` → D–H 盘 `\Tencent\wegame\wegame.exe`）→ `os.startfile` → 最多 12 次（约 2s/次）查窗口；找到后等 3s → 置前 → 等 2s 返回；约 24s 未见窗口返回 None。
 - **导航 `_login_and_navigate(account, wg_cfg, skip_step9=False)`**：登录链等待已改为 `core/anchors.py` 的画面锚点轮询（`_wait_for_anchor` 未命中后按 interval 抖动休眠，默认 0.5s；步骤6 模式标签加载轮询传 1.0s；超时/停止返回 False 并中止后续点击）：步骤1前 `check_login_button` → 可选步骤1后 `check_account_list_open`（暗像素占比 >0.75 **且** 登录按钮模板分 <0.70，即下拉面板遮住按钮）→ 步骤2后 `check_login_ready`（**只要求登录按钮模板 ≥0.88**；下拉面板暗像素占比仅用于调试，深色登录背景可达 0.71，不能再用 <0.50 判收起）→ 步骤3后 `check_game_app_tile` → 步骤4 `click_game_app` 后 `check_launch_button` → 步骤5 `click_launch_btn` 后以 `wait_game_launch` 秒为窗口出现预算轮询 `find_window`；找到窗口后不再等满配额，改用 `win32gui.IsWindowVisible` 1s 抖动轮询等窗口可见；可见后 `_ensure_game_foreground`（若 `_game_is_foreground(hwnd)` 已为真直接返回，不再走 `bring_to_foreground` 的 1s 等待，否则反复 `bring_to_foreground` 并校验前台，超时/失败→False，不 OCR）。模式锚点等待共用 `load_deadline = launch_start + wait_game_launch + game_anchor_timeout`（每次 `mode_attempt` 重算剩余预算，`_wait_for_anchor(..., interval=1.0)` 未命中后约 1s 再试），总预算耗尽→False。只有游戏窗口在当前前台（同 hwnd/同 PID）时才对整屏做 `check_mode_label`：OCR 找“烽火地带”（PSM11 1.0×、未确认再 1.5×；候选放大 2× PSM6 合并成完整词、fuzzy≥85），用 OCR 框中心点击**一次**（**不再使用 `mode_btn_pos`**，也不再双击）。**前台校验覆盖 OCR 前后和点击瞬间**：`_check_mode_label` 在 OCR 前验前台，OCR 完成后再验一次；若耗时约 3s 的 OCR 期间 WeGame 弹窗抢走前台，则作废本次命中并重试（必要时重新 `bring_to_foreground`）。外层 `mode_attempt` 最多 3 次：OCR 后、`_capture` 后都再验前台，命中后在点击前再次校验前台；点击一次后直接转入大厅状态等待（`click_game_mode` 不再固定 sleep，若点击后前台被抢则转入状态等待）。**后续大厅/弹窗/菜单锚点也都有前台门禁**（`_detect_game_state_for(hwnd)`、`_check_menu`）；`_wait_for_game_lobby` 在前台丢失时最多每秒尝试一次重新置前。2026-12-15 的误点根因是 OCR 完成后未复核前台：OCR 前的游戏截图命中，3.3s 后前台已变成 WeGame/桌面；**事后那张 WeGame 页面截图并不含“烽火地带”，对它重新 OCR 返回 None**。步骤7 `_wait_for_game_lobby(name, timeout, hwnd=hwnd)`：`popup_continue` 模板命中优先 → 每次 `press_space()` 一次、最多3次；`lobby_hud` 连续两次命中才通过；`unknown` 继续等；超时 20s → False。步骤8 `_tab_and_wait_main_menu(name, timeout, hwnd=hwnd)`：`press_tab()` 后等 `topnav_teqinchu` 模板；超时则按当前状态：弹窗→关闭并等大厅后重试 Tab，仍是大厅→重试 Tab，unknown 或前台非游戏→False，最多2次。WeGame 锚点超时固定 15s、游戏锚点超时固定 20s、菜单锚点超时固定 10s（`WEGAME_ANCHOR_TIMEOUT` / `GAME_ANCHOR_TIMEOUT` / `MENU_ANCHOR_TIMEOUT`，定义在 `gui/account_panel.py`）；旧的 `wait_before_app` / `wait_before_space` 已废弃，GUI 不显示且代码不读取；步骤9 `skip_step9=False` 才点击 `dash_entry_pos`。
-- **步骤 10**：`main(stop_event, status_callback=_capture_callback, single_cycle=True)`；回调把 `remain_times` 存闭包并往 `main_window.status_queue` 放 `(remain_times, wait_list)` 元组（`MainWindow._poll_loop` 只认 `None` 哨兵，元组被丢弃；完成时间用闭包变量）。完成后 `valid_times = [t for t in latest_remain_times[1:] if t > 0]`，`min` 正值 → `now + 秒数` 的 `%H:%M` 写入 `estimated_end`，否则写 `'—'`；每个账号处理完即 `_save_accounts()`。**固定排除下标 0，假定为 tech**；`dash_page` 列表可能缩短导致错位（见限制）。
+- **步骤 10**：`main(stop_event, status_callback=_capture_callback, single_cycle=True)`；回调把 `remain_times` 存闭包并往 `main_window.status_queue` 放 `(remain_times, wait_list)` 元组（`MainWindow._poll_loop` 只认 `None` 哨兵，元组被丢弃；完成时间用闭包变量）。`main` 现在另返回 `core.round_report.ManufacturingReport`（拍照时间、按部门名映射的最终状态、最终队列是否非空、本轮启动的部门；停止/异常/部门缺失为失败状态）；完整状态由 `dash_page(..., department_states=...)` 在最终检查时提供，不能由会省略“空闲且无队列”部门的旧 `remain_times` 列表反推。该报告只用于日志诊断与“制造步骤是否正常”的判定，不参与关机时刻计算，也不替换旧 `estimated_end`。完成后 `valid_times = [t for t in latest_remain_times[1:] if t > 0]`，`min` 正值 → `now + 秒数` 的 `%H:%M` 写入 `estimated_end`，否则写 `'—'`；每个账号处理完即 `_save_accounts()`。**固定排除下标 0，假定为 tech**；`dash_page` 列表可能缩短导致错位（见限制）。
 - **步骤 11 / 退出**：`wg_cfg.get('exit_method', 'taskkill')` 传给 `_exit_game()`；`exit_game(method='alt_f4')` 底层默认是 `alt_f4`，支持 alt_f4 / wm_close / taskkill，未知 method 静默无操作；`_exit_game()` 最多轮询 30s（每轮 jitter_sleep(1)）等待窗口消失，超时再 taskkill；随后 `exit_wegame()` + `_wait_check(3)`。
-- **失败判定 `_cycle_has_failure`**：WeGame 激活失败、导航失败、外层异常、或至少 2 个账号有有效 `estimated_end` 且分钟差跨天修正后 > 480（8h）。`main(single_cycle=True)` 内部异常/`IncorrectPageError` **不置失败标志**，通常写 `'—'`。仅预约模式（`_is_monitoring` 且 `loop_var.get()` 且未停止）重试，`_retry_count` 最多 3 次，重试在 finally 里直接 `_start_one_cycle()` 新起线程并 `return`（本轮不执行追加补货）；重试耗尽（>3）后不清计数，只有进入 `else` 分支（无失败，或非预约重试条件：非监控、未勾选循环执行、已停止）才清零，因此之后再次失败可能不再重试。
+- **失败判定 `_cycle_has_failure`**：WeGame 激活失败、导航失败、外层异常、或至少 2 个账号有有效 `estimated_end` 且分钟差跨天修正后 > 480（8h）。`main(single_cycle=True)` 内部异常/`IncorrectPageError` **不置失败标志**，通常写 `'—'`。仅预约模式（`_is_monitoring` 且 `loop_var.get()` 且未停止）重试，`_retry_count` 最多 3 次，重试在 finally 里调用 `_start_one_cycle(round_id=self._power_round_id)` 新起线程并 `return`（沿用同一关机轮次，不重绑、不执行追加补货）；重试耗尽（>3）后不清计数，只有进入 `else` 分支（无失败，或非预约重试条件：非监控、未勾选循环执行、已停止）才清零，因此之后再次失败可能不再重试。
 - **预约调度（“循环执行”）**：`loop_var` 不持久化。勾选时若 `_is_running`（正在跑一轮）只打印“预约将在本轮完成后生效”并返回，**不启动监控**，事后也不会补启。否则启动 `_schedule_thread`。监控循环：读取启用账号 → 下次时间 = 所有有效 `estimated_end` 中“今天该时刻”的最晚值 + 1 分钟，已过则 +1 天；无有效值则 `time.time() + loop_interval`（默认 28800）→ 可中断等待（每约 0.5s 检查 `_user_stop`/`loop_var`/`_schedule_dirty`，dirty 时重算）→ 到点后若 `now_hour <= auto_run_until_hour` 自动执行，否则 `messagebox.askyesno`（选否退出监控）→ `_start_one_cycle()` → 等本轮结束。`_stop_scheduler`（停止/F8）只置停止标志，不清 `loop_var`；取消勾选只停监控，不影响已启动的看门狗；预约等待期间停止按钮禁用。
 - **F8/全局热键**：`MainWindow` 启动时读取 `hotkey`（默认 f8），`keyboard.add_hotkey`（全局），失败降级窗口 `bind`；1s 节流；回调 `after(0)` 到主线程。逻辑：单账号 worker 存活 → 停止单账号；`account_panel._is_running`（**仅正在执行的一轮**）→ `_stop_scheduler`；否则启动单账号。**仅预约等待时按 F8 会启动单账号，而不是停止预约**；`_start_automation` 只拒绝正在执行的一轮。
+- **下一轮制造完成后自动关机（`core/power_control.py`）**：控制面板一次性复选框，状态仅内存；`armed` 只绑定勾选后新开始的多账号逻辑轮，当前已在运行的不追溯；`bound` 只在重试链最终终结时结算一次。**关机时刻 = 本轮运行结束时刻 + 5 分钟**（`GRACE_SECONDS=300`，在 `_run_one_cycle` 的 finally 里、最后一个账号与 `exit_wegame()` 之后取锚）；`plan_shutdown(now)` 不再接受任何账号/部门计时，`MIN_NOTICE_SECONDS=60` 只作兜底。2026-12-17 的 bug 正是旧口径把轮前遗留的 6 小时 tech 计时当成本轮完成时间；新口径彻底与制造计时无关。是否关机只看本轮是否正常跑完：`_cycle_has_failure`、外层异常、用户停止、单账号 worker 仍存活，或任一账号的 `main()` 返回非 `ok`（页面检测失败/异常/被停止）都不关机；是否启动过制造不影响。逐账号打印 `[关机] <账号>: 制造步骤正常（本轮启动: …）` 仅作日志。Windows 命令 `/s /t N /f /d p:0:0 /c ...`，仅退出码 0 才显示 `scheduled`；`/f` 可能丢失其他程序未保存内容。`scheduled` 与 `armed/bound` 会阻止单账号、补货及新的预约；绑定轮终结后监控停下且不补货。取消勾选只撤销未提交的 `armed/bound`；已提交只能用“取消关机”调用 `/a`，成功才清状态，失败保留计划。“关闭程序不会取消已提交计划”，关闭时先确认，再用 `close()` 清未提交预约并阻止迟到回调；新进程不接管旧计划。具体状态、线程与限制见 [docs/architecture.md 3.8](docs/architecture.md#38-下一轮制造完成后自动关机)。
 - **GUI 写回**：`_save_accounts()` 把内存 `accounts`+`wegame` 整体写回 `accounts.yaml` 并置 `_schedule_dirty=True`；`_save_wg_config()` 保存 6 个坐标、1 个等待（`wait_game_launch`）、`loop_interval`、`wegame_path`，**不写 `exit_method`**；`_start_scheduler` 会先调 `_save_wg_config()`（失败不阻断启动），若在监控则 `loop_var.set(False)`，然后启动一轮并**无条件新建** watchdog。预约监控每轮开头 `_load_accounts()` 重读文件，会丢弃未保存的界面修改。
 - **账号对话框**：名称、点击坐标 + 3 秒获取、向下滚轮次数（0–10 仅提示，不校验范围）、完成时间 + “当前时间”/“清空”；**无启用字段**（新增恒启用，编辑保留原值）。`parse_end_time` 接受空/`—`/`-`/`--` → `''`，`H:MM` 自动补零、全角冒号兼容、范围 00:00–23:59。`'—'` 在编辑框显示为空，不改直接确定会写回 `''`。手工完成时间会被下一轮实际运行覆盖。
 
 ### 自动补货模式（`core/replenishment.py` + `AccountPanel`）
 
 - **触发**：看门狗 `_replenish_watchdog` 只在“启动全部”（`_start_scheduler`，每次新建）或成功进入预约监控（`_start_schedule_monitor`，仅无存活看门狗时；若勾选“循环执行”时正在跑一轮，则既不启监控也不启看门狗）后存在；只打开 GUI 不会自动补货。看门狗循环睡到下一个本地 02:00（`_wait_check`，仅认 `_user_stop`），醒来重读 `user_config.auto_replenish.enabled`；关闭则跳过；若 `_is_running` 则置 `_replenish_after_cycle=True`，否则立即 `_start_replenish_cycle()`。没有 2:00–5:00 窗口或 3 点预约判断。取消“循环执行”不会停看门狗；点“停止”只把 `_user_stop` 置 True（使看门狗退出）；之后的“启动全部”/预约到点/手动补货/新一轮启动会把它重新置 False。
-- **手动补货**：`_start_replenish_cycle()` 只拒绝 `_is_running`；不检查 `enabled`、不检查单账号、不停预约监控；阈值/数量直接取 GUI 变量。补货轮不置失败标志、不重试、不写 `estimated_end`、不消费 `_replenish_after_cycle`。
+- **手动补货**：`_start_replenish_cycle()` 拒绝 `_is_running`，并要求关机控制器为 `idle`（`armed/bound/scheduling/scheduled` 均拒绝）；显式手动补货会清 `_power_auto_closed`。不检查 `enabled`、不检查单账号、不停预约监控；阈值/数量直接取 GUI 变量。补货轮不置失败标志、不重试、不写 `estimated_end`、不消费 `_replenish_after_cycle`。看门狗醒来若 `_power_auto_closed` 置位或控制器非 `idle` 则跳过，不置 `_replenish_after_cycle`。
 - **补货轮 `_run_replenish_cycle`**：`_load_accounts()` → 启用账号 → 读 GUI 阈值/数量 → 从 `config.yaml` 读原始 `replenish_coords` → 逐账号：`activate_wegame` → 等 3s → `_login_and_navigate(..., skip_step9=True)` → `do_replenish_materials(coords, threshold, qty)`（异常仅打印）→ `_exit_game(exit_method)` → `exit_wegame()` → 等 3s；结束 `exit_wegame()`，finally `after(0, _on_scheduler_stopped)`。
 - **`_replenish_after_cycle`**：只在 `_run_one_cycle` 的 finally 被消费（在重试判断之后；若触发重试会 return 延后到重试轮）。若 2:00 正在跑的是手动补货轮，标记会留到下一次制造轮结束。
 - **`do_replenish_materials(coords, threshold, quantity)`**：步骤 9–12 导航（部门标签 → 军需处 → 医疗部门 → 收集品）；顺序处理钛合金、高级燃料：点击材料 → 1s → 按材料自己的 `quantity_region` 缩放截屏（PIL+灰度+Otsu+`--psm 7` 数字白名单，失败→0）→ `>= threshold` 跳过；否则点 `increase_btn` `quantity` 次（各 0.3s）→ `fill_btn`（1s）→ `buy_btn`（1s）→ 再点 `buy_btn`（2s）。两材料后**无条件**步骤 18–21：`esc` → `warehouse_tab` → `sort_btn` → `confirm_sort`（各 1s）。不检查停止信号、不校验分辨率、无界面切换检测、无按材料异常处理、不写 debug 截图。
@@ -203,8 +205,9 @@ taskkill //f //pid <进程ID>
 | 多账号 `scheduler_thread` | 启动全部/预约到点/手动补货/重试 | `_user_stop=True` + `stop_event.set()`；关闭时仅在 `_is_running` 时 join 3s |
 | 预约监控 `_schedule_thread` | 勾选循环执行 | `loop_var=False` 或 `_user_stop=True`；`_stop_schedule_monitor` 只置引用 None，不 join；关闭时**未显式停止** |
 | 看门狗 `_replenish_watchdog_thread` | 启动全部（每次新建）/循环执行（无存活时） | 仅 `_user_stop=True`；取消循环执行**不会**停；关闭时**未显式停止** |
+| 关机取消线程 | 点击“取消关机” | 一次性调用串行化的 `shutdown.exe /a`，完成后用 `after` 回主线程；无独立停止机制 |
 
-`_on_close()` 只注销热键、停并 join 单账号 worker（3s）、若 `account_panel._is_running` 真则 stop + join scheduler_thread（3s）、恢复 stdout 后 destroy；预约监控与看门狗是 daemon，随进程退出结束。
+`_on_close()` 先对已提交/正在提交的系统关机计划确认“关闭不会取消”，再调用 `account_panel._prepare_power_close()`（`close()` 清掉未提交的预约并拒绝迟到回调，但保留已接受计划），之后才注销热键、停并 join 单账号 worker（3s）、若 `account_panel._is_running` 真则 stop + join scheduler_thread（3s）、恢复 stdout 后 destroy；预约监控与看门狗是 daemon，随进程退出结束。
 
 ### GUI 单账号/配方/热键
 
@@ -232,10 +235,11 @@ taskkill //f //pid <进程ID>
 13. `_save_accounts` 会覆盖运行期间的外部手动修改；`_save_wg_config` 失败不阻止“启动全部”；预约监控重读账号会丢弃未保存界面值（含 `loop_interval`）；阈值/补货量只有点 Spinbox 箭头才落盘，但补货轮读界面变量。
 14. 测试依赖未入库的 `dist/Tesseract-OCR` 与完整 Windows 依赖；`PyInstaller` 未声明；`Pillow` 仅隐式依赖；`build.bat`/`build.spec` 硬编码本机环境且须从仓库根运行。
 15. `config.yaml` 的 `standard_screen`、`data/accounts.yaml` 的 `craft_start_wait` 未被读取；`beautifulsoup4` 是遗留依赖；`scripts/` 为未入库且坐标过时的 OCR 实验；`main.test2()` 会真实消耗 tech 队列首项；GUI 标题仍为 v1.0。
+16. 自动关机的口径是“本轮运行结束 + 5 分钟”，**不参考游戏内制造计时**：它不会等制造真正完成，也不校验完成情况；`/f` 可能丢失其他程序未保存内容，Windows 策略也可能阻止关机。“已接受”不等于“已关机”。计划一旦提交会随程序关闭/崩溃保留，新进程不接管其归属；取消成功不会恢复已停止的监控/补货。仅支持多账号，`armed` 会阻止单账号/补货，当前已在运行的轮次不追溯。
 
 ## 测试
 
-- **pytest**（`tests/`，8 个文件、70 个用例；2026-12-16 全部通过）：
+- **pytest**（`tests/`，9 个文件、91 个用例；2026-12-17 全部通过）：
 
   ```bash
   D:/Anaconda3/envs/deltaforce/python.exe -m pytest tests -q
@@ -245,7 +249,8 @@ taskkill //f //pid <进程ID>
 
   - `tests/test_utils.py`（9）：`calc_jitter`×2、编码回退×2、`project_root`、YAML 往返、`resolve_tesseract_path`×2、`click_at` 抖动
   - `tests/test_ocr.py`（8）：`best_match_item`×4、`time_to_seconds`×4
-  - `tests/test_automator.py`（4）：`_wait_for_dashboard` 命中即返回/超时不落盘/停止返回 None（monkeypatch `is_main_page`，不截图）、`department_status` 空闲判定只 OCR 一次
+  - `tests/test_automator.py`（8）：`_wait_for_dashboard` 命中即返回/超时不落盘/停止返回 None（monkeypatch `is_main_page`，不截图）、`department_status` 空闲判定只 OCR 一次、结构化报告保留部门/队列/秒级时间与停止/空/缺项状态；`main(single_cycle=True)` 即使旧剩余时间列表被缩短也返回完整部门状态；`dash_page` 只把本轮启动的部门记入 `started_departments`
+  - `tests/test_power_control.py`（18）：结束时刻 + 5 分钟、自定义冗余/最短提示、非法冗余与超范围拒绝、不再接受制造计时参数、失败轮不提交并回传原因、`shutdown.exe` 参数/退出码/超时、预约仅绑定下一轮、重试不重复提交、失败/取消/关闭生命周期、状态快照在系统调用中可读及提交与取消串行化；全部注入假后端，不执行真实关机
   - `tests/test_account_panel.py`（27）：`parse_end_time`×16 + 登录捕获 8 个点顺序与“位于对应动作前”×2（`skip_step9` False/True）+ `login_07` 弹窗状态单次空格后 Tab + 锚点超时返回 None 并触发 timeout 调试捕获 + 前台不是游戏窗口时跳过大厅/弹窗判定 + OCR 期间前台被抢走时作废命中、重新置前并重试 + 不再睡满 `wait_game_launch`、以 1s 轮询等窗口可见后立即做模式 OCR + 旧 `wait_before_app`/`wait_before_space` 被忽略、锚点超时使用固定常量 + `_wait_for_anchor` 支持自定义轮询间隔 + 模式轮询静默 OCR 明细（`verbose=False`）、未命中日志 10s 节流
   - `tests/test_anchors.py`（7）：模板文件/尺寸与搜索窗命中、登录就绪组合判定、弹窗优先的状态判定、OCR 粗扫→局部复检与 token 合并、无候选返回 None、已确认命中的 bbox 内的粗扫碎片不再重复复检（OCR 用 fake `image_to_data`）
   - `tests/test_debug_capture.py`（7）：开关配置/环境变量优先级、全屏+区域裁剪+清单写入、区域裁剪、label 清理、抓屏失败不抛异常、`ensure_session_dir` 在首次截图前创建会话
