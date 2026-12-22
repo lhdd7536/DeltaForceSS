@@ -87,8 +87,11 @@ def _make_login_panel(monkeypatch, events, state_plan=('lobby',)):
                         lambda: ok('login_ready', (859, 687, 202, 36), (960, 705)))
     monkeypatch.setattr(anchor_module, 'check_game_app_tile',
                         lambda: ok('game_app_tile', (171, 332, 166, 57), (254, 360)))
-    monkeypatch.setattr(anchor_module, 'check_launch_button',
-                        lambda: ok('launch_button', (1409, 893, 260, 50), (1539, 918)))
+    monkeypatch.setattr(
+        anchor_module, 'detect_launch_button_state',
+        lambda *args, **kwargs: anchor_module.LaunchButtonStateResult(
+            'launch', 'fake: 启动按钮模板命中', (1409, 893, 260, 50), (1539, 918),
+            '启动', 100.0))
     monkeypatch.setattr(anchor_module, 'check_mode_label',
                         lambda **kwargs: ok('mode_label', (175, 978, 86, 29), (218, 992), score=100.0))
     monkeypatch.setattr(anchor_module, 'check_topnav_teqinchu',
@@ -384,3 +387,245 @@ def test_wait_for_anchor_throttles_miss_logs_to_10_seconds(monkeypatch, capsys):
     # 30s 内只在 0s、10s、20s 打了未命中日志（旧逻辑每 2s 一条，约 15 条）。
     assert out.count('未命中（已等') == 3
     assert '超时「测试锚点」' in out
+
+
+def test_switch_account_click_retried_when_first_click_only_activates_main_window(
+        monkeypatch, capsys):
+    """点击前前台是同 PID 的 no_active_wnd 时，首击只激活主窗口，应确认后补点一次。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    main_hwnd, dialog_hwnd = 777, 456
+    focus = {'hwnd': dialog_hwnd}
+    monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: focus['hwnd'])
+
+    clicks = {'n': 0}
+    original_click_switch = ap.wegame_switcher.click_account_management
+
+    def click_switch(pos):
+        original_click_switch(pos)
+        clicks['n'] += 1
+        # 模拟日志中的情形：第一次点击只把 no_active_wnd 切回 WeGame 主窗口
+        focus['hwnd'] = main_hwnd
+        return True
+
+    monkeypatch.setattr(ap.wegame_switcher, 'click_account_management', click_switch)
+
+    def fake_open():
+        if clicks['n'] >= 2:
+            return ap.anchors.AnchorResult('account_list_open', True, 0.91, '面板已展开')
+        return ap.anchors.AnchorResult(
+            'account_list_open', False, 0.2,
+            '暗像素占比=0.665；登录按钮 score=0.999')
+
+    monkeypatch.setattr(ap.anchors, 'check_account_list_open', fake_open)
+
+    # 进入游戏阶段后，前台切到 _make_login_panel 的假游戏窗口 123。
+    original_click_launch = ap.wegame_switcher.click_launch_btn
+
+    def click_launch(pos):
+        result = original_click_launch(pos)
+        focus['hwnd'] = 123
+        return result
+
+    monkeypatch.setattr(ap.wegame_switcher, 'click_launch_btn', click_launch)
+
+    assert panel._login_and_navigate(account, wg_cfg, wegame_hwnd=main_hwnd) is True
+    assert clicks['n'] == 2
+    out = capsys.readouterr().out
+    assert '步骤1 点击前 WeGame 主窗口不在前台' in out
+    assert '补点一次切换账号' in out
+
+
+def test_switch_account_no_extra_click_when_first_click_opens_panel(monkeypatch):
+    """点击前主窗口不在前台，但第一下已经展开面板：不能再补点把面板点关。"""
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    focus = {'hwnd': 456}
+    monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: focus['hwnd'])
+    monkeypatch.setattr(ap, 'jitter_sleep', lambda seconds: None)
+    clicks = []
+
+    def click_switch(pos):
+        clicks.append(pos)
+        focus['hwnd'] = 777
+        return True
+
+    monkeypatch.setattr(ap.wegame_switcher, 'click_account_management', click_switch)
+    monkeypatch.setattr(
+        ap.anchors, 'check_account_list_open',
+        lambda: ap.anchors.AnchorResult('account_list_open', True, 0.91, '面板已展开'))
+    panel._wait_for_anchor = (
+        lambda *args, **kwargs:
+        ap.anchors.AnchorResult('account_list_open', True, 0.91, '面板已展开'))
+
+    assert panel._click_switch_account_and_wait_panel(
+        '测试账号', [1043, 576], 777, 15.0) is True
+    assert clicks == [[1043, 576]]
+
+
+def test_switch_account_no_extra_click_when_foreground_unchanged(monkeypatch):
+    """点击前主窗口就在前台，等待超时按原逻辑失败，不把普通失败当成窗口激活。"""
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    monkeypatch.setattr(ap.win32gui, 'GetForegroundWindow', lambda: 777)
+    monkeypatch.setattr(ap, 'jitter_sleep', lambda seconds: None)
+    clicks = []
+    monkeypatch.setattr(
+        ap.wegame_switcher, 'click_account_management',
+        lambda pos: clicks.append(pos) or True)
+    panel._wait_for_anchor = lambda *args, **kwargs: None
+
+    assert panel._click_switch_account_and_wait_panel(
+        '测试账号', [1043, 576], 777, 15.0) is False
+    assert clicks == [[1043, 576]]
+
+
+def _launch_state_result(state, detail='fake'):
+    label = {'launch': '启动', 'update': '更新'}.get(state, '')
+    score = 100.0 if state != 'unknown' else 0.0
+    return ap.anchors.LaunchButtonStateResult(
+        state, detail, (1409, 893, 260, 50), (1539, 918), label, score)
+
+
+def test_login_update_button_clicked_once_then_launch_after_update_ready(monkeypatch, capsys):
+    """按钮为“更新”时：点一次开始更新，等待期间不重复点，恢复“启动”后再点启动。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    wg_cfg['wait_game_update'] = 3600
+    states = iter([
+        _launch_state_result('update', 'OCR 按钮文字“更新”'),
+        _launch_state_result('update', 'OCR 按钮文字“更新”'),   # 点击后仍显示更新：只等待
+        _launch_state_result('launch', 'OCR 按钮文字“启动”'),
+    ])
+    probe_states = []
+
+    def fake_probe(*args, **kwargs):
+        result = next(states)
+        probe_states.append(result.state)
+        return result
+
+    monkeypatch.setattr(ap.anchors, 'detect_launch_button_state', fake_probe)
+    clicks = {'n': 0}
+
+    def fake_find_window(cls, title):
+        events.append(('action', 'find_window', (cls, title)))
+        # 更新期间没有游戏窗口；第二次点击“启动”之后才出现。
+        return 123 if clicks['n'] >= 2 else None
+
+    monkeypatch.setattr(ap.wegame_switcher, 'find_window', fake_find_window)
+    original_click = ap.wegame_switcher.click_launch_btn
+
+    def click_launch(pos):
+        clicks['n'] += 1
+        return original_click(pos)
+
+    monkeypatch.setattr(ap.wegame_switcher, 'click_launch_btn', click_launch)
+
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    assert clicks['n'] == 2
+    assert probe_states == ['update', 'update', 'launch']
+    click_indexes = [i for i, e in enumerate(events)
+                     if e[0] == 'action' and e[1] == 'click_launch_btn']
+    assert len(click_indexes) == 2
+    assert events[click_indexes[0] - 1][0:2] == ('capture', 'login_05_before_click_update')
+    assert events[click_indexes[1] - 1][0:2] == ('capture', 'login_05_before_click_launch')
+    out = capsys.readouterr().out
+    assert '检测到“更新”按钮' in out
+    assert '按钮已恢复“启动”' in out
+    assert '更新完成，点击启动' in out
+
+
+def test_update_game_auto_launch_skips_second_click(monkeypatch, capsys):
+    """更新完成后游戏自行启动：不再点击 WeGame 的“启动”，直接进入加载等待。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    wg_cfg['wait_game_update'] = 3600
+    probe_calls = {'n': 0}
+
+    def fake_probe(*args, **kwargs):
+        probe_calls['n'] += 1
+        if probe_calls['n'] == 1:
+            return _launch_state_result('update', 'OCR 按钮文字“更新”')
+        return _launch_state_result('unknown', 'OCR 按钮文字“更新中”')
+
+    monkeypatch.setattr(ap.anchors, 'detect_launch_button_state', fake_probe)
+    find_calls = {'n': 0}
+
+    def fake_find_window(cls, title):
+        find_calls['n'] += 1
+        events.append(('action', 'find_window', (cls, title)))
+        return 123 if find_calls['n'] >= 2 else None
+
+    monkeypatch.setattr(ap.wegame_switcher, 'find_window', fake_find_window)
+
+    assert panel._login_and_navigate(account, wg_cfg) is True
+    launch_clicks = [e for e in events
+                     if e[0] == 'action' and e[1] == 'click_launch_btn']
+    assert len(launch_clicks) == 1  # 只有点击“更新”那一次
+    labels = [e[1] for e in events if e[0] == 'capture']
+    assert 'login_05_before_click_update' in labels
+    assert 'login_05_before_click_launch' not in labels
+    out = capsys.readouterr().out
+    assert '视为更新完成并自动启动' in out
+    assert '跳过等待窗口出现' in out
+
+
+def test_update_wait_stops_when_user_stops(monkeypatch, capsys):
+    """等待更新期间按停止：返回 False、不再点击，也不当作超时失败。"""
+    events = []
+    panel, account, wg_cfg = _make_login_panel(monkeypatch, events, state_plan=('lobby',))
+    wg_cfg['wait_game_update'] = 3600
+    monkeypatch.setattr(ap.wegame_switcher, 'find_window', lambda *args: None)
+    probe_calls = {'n': 0}
+
+    def fake_probe(*args, **kwargs):
+        probe_calls['n'] += 1
+        if probe_calls['n'] == 1:
+            return _launch_state_result('update', 'OCR 按钮文字“更新”')
+        panel._user_stop = True
+        return _launch_state_result('unknown', 'OCR 按钮文字“更新中”')
+
+    monkeypatch.setattr(ap.anchors, 'detect_launch_button_state', fake_probe)
+    assert panel._login_and_navigate(account, wg_cfg) is False
+    assert probe_calls['n'] == 2
+    launch_clicks = [e for e in events
+                     if e[0] == 'action' and e[1] == 'click_launch_btn']
+    assert len(launch_clicks) == 1
+    assert not any(e[0] == 'capture' and e[1] == 'anchor_timeout' for e in events)
+    assert '用户停止，放弃等待游戏更新' in capsys.readouterr().out
+
+
+def test_wait_for_game_update_times_out_and_snapshots(monkeypatch, capsys):
+    panel = object.__new__(ap.AccountPanel)
+    panel._user_stop = False
+    clock = [0.0]
+    monkeypatch.setattr(ap.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(ap, 'jitter_sleep',
+                        lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(ap.wegame_switcher, 'find_window', lambda *args: None)
+    monkeypatch.setattr(
+        ap.anchors, 'detect_launch_button_state',
+        lambda *args, **kwargs: _launch_state_result('unknown', 'OCR 按钮文字“更新中”'))
+    snapshots = []
+    monkeypatch.setattr(ap.debug_capture, 'snapshot',
+                        lambda label, **kwargs: snapshots.append((label, kwargs)))
+
+    assert panel._wait_for_game_update_ready('测试账号', 10) is None
+    assert snapshots and snapshots[0][0] == 'anchor_timeout'
+    assert snapshots[0][1]['phase'] == 'timeout'
+    assert snapshots[0][1]['extra']['anchor'] == 'game_update'
+    out = capsys.readouterr().out
+    assert '等待游戏更新超时' in out
+    assert '已点击更新' in out
+
+
+@pytest.mark.parametrize('cfg,expected', [
+    ({}, 3600),
+    ({'wait_game_update': '120'}, 120),
+    ({'wait_game_update': 'abc'}, 3600),
+    ({'wait_game_update': None}, 3600),
+    ({'wait_game_update': 0}, 3600),
+    ({'wait_game_update': -5}, 3600),
+])
+def test_get_game_update_wait_seconds(cfg, expected):
+    assert ap.AccountPanel._get_game_update_wait_seconds(cfg) == expected

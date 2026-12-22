@@ -34,6 +34,7 @@ from core import debug_capture
 from core import anchors
 from core import foreground_watch
 from core import power_control
+from core import shutdown_batch
 
 
 ACCOUNTS_FILE = os.path.join(PROJECT_ROOT, 'data', 'accounts.yaml')
@@ -44,6 +45,19 @@ USER_CONFIG_FILE = os.path.join(PROJECT_ROOT, 'user_config.yaml')
 WEGAME_ANCHOR_TIMEOUT = 15.0
 GAME_ANCHOR_TIMEOUT = 20.0
 MENU_ANCHOR_TIMEOUT = 10.0
+
+# 登录链步骤5：遇到“更新”按钮时点击开始更新并等待。等待时长可由
+# accounts.yaml 的 wegame.wait_game_update 配置（秒）；缺失/非法/≤0 回退默认。
+GAME_UPDATE_WAIT_DEFAULT = 3600
+GAME_UPDATE_POLL_INTERVAL = 3.0
+GAME_UPDATE_PROGRESS_LOG_INTERVAL = 30.0
+
+# 关机方式（一次性、仅内存）：''=关闭，'A'=制造完成后，'B'=制造完成且补货完成后
+POWER_MODE_LABELS = (
+    ('', '关闭自动关机'),
+    (shutdown_batch.MODE_A, 'A：制造完成后关机'),
+    (shutdown_batch.MODE_B, 'B：制造完成且补货完成后关机'),
+)
 
 
 def _load_yaml(path):
@@ -89,7 +103,7 @@ class AccountPanel(ttk.Frame):
         self._max_retries = 3
         # 账号/完成时间被 GUI 修改后置位，预约监控据此重算下次执行时间
         self._schedule_dirty = False
-        # 下一轮制造完成后自动关机：一次性预约、系统计划与界面状态。
+        # 自动关机（A 制造完成后 / B 制造完成且补货完成后）：一次性预约、批次与系统计划。
         self._power = power_control.ShutdownController()
         self._power_round_seq = 0
         self._power_round_id = None
@@ -98,6 +112,14 @@ class AccountPanel(ttk.Frame):
         self._power_attempt_error = False
         self._power_auto_closed = threading.Event()
         self._power_cancel_running = False
+        # 关机方式（'' / 'A' / 'B'）与当前关机批次（core.shutdown_batch.ShutdownBatch）
+        self._power_mode = ''
+        self._shutdown_batch = None
+        self._batch_lock = threading.RLock()
+        # 批次内正在执行的任务：None / 'replenish' / 'manufacture'
+        self._batch_job = None
+        self._batch_timer_thread = None
+        self._batch_timer_wake = threading.Event()
 
         self.accounts = []
         self._load_accounts()
@@ -273,14 +295,16 @@ class AccountPanel(ttk.Frame):
         ttk.Button(ctrl_row2, text='手动补货',
                    command=self._start_replenish_cycle).pack(side=tk.LEFT, padx=(8, 0))
 
-        # ── 下一轮制造完成后自动关机（一次性预约，不写入配置） ──
+        # ── 关机方式：A 制造完成后 / B 制造完成且补货完成后（一次性，不写配置） ──
         ctrl_row3 = ttk.Frame(ctrl_frame)
         ctrl_row3.pack(fill=tk.X, pady=(0, 2))
-        self._power_var = tk.BooleanVar(value=False)
-        self.power_check = ttk.Checkbutton(
-            ctrl_row3, text='下一轮制造完成后自动关机',
-            variable=self._power_var, command=self._on_power_toggle)
-        self.power_check.pack(side=tk.LEFT, padx=(0, 4))
+        self._power_mode_var = tk.StringVar(value=POWER_MODE_LABELS[0][1])
+        self.power_mode_box = ttk.Combobox(
+            ctrl_row3, textvariable=self._power_mode_var, state='readonly',
+            values=[label for _, label in POWER_MODE_LABELS], width=30)
+        self.power_mode_box.pack(side=tk.LEFT, padx=(0, 4))
+        self.power_mode_box.bind(
+            '<<ComboboxSelected>>', lambda _event: self._on_power_mode_change())
         self.power_status_label = ttk.Label(ctrl_row3, text='', foreground='gray')
         self.power_status_label.pack(side=tk.LEFT, padx=(6, 4))
         self.btn_cancel_shutdown = ttk.Button(
@@ -359,6 +383,7 @@ class AccountPanel(ttk.Frame):
         phase2.grid(row=2, column=0, sticky='nsew', padx=2, pady=2)
         _add_coord_row(phase2, '4', '三角洲应用', 'game_app_pos', [150, 400])
         _add_coord_row(phase2, '5', '启动按钮', 'launch_btn_pos', [960, 800])
+        _add_wait_row(phase2, '     游戏更新等待:', 'wait_game_update', GAME_UPDATE_WAIT_DEFAULT)
 
         # ── 导航阶段（步骤 6-9），右侧 ──
         phase3 = ttk.LabelFrame(wg_inner, text='导航阶段（步骤 6-9）', padding=4)
@@ -546,21 +571,27 @@ class AccountPanel(ttk.Frame):
         return self._schedule_thread is not None and self._schedule_thread.is_alive()
 
     def _begin_power_round(self):
-        """开始一个新的逻辑轮；返回轮次 ID，被关机计划阻止时返回 None。"""
+        """为一项新任务准备关机绑定；返回轮次/批次 ID，被阻止时返回 None。"""
         ctl = power_control.ShutdownController
         state = self._power_snapshot().state
+        batch = self._shutdown_batch
+        if state == ctl.BOUND and batch is not None:
+            # 本批次先跑了补货（补货时已绑定）；制造的仍是同一个批次 id
+            return self._power_round_id
         if state not in (ctl.IDLE, ctl.ARMED):
-            print(f'[关机] 当前状态（{state}）不允许启动新的制造轮')
+            print(f'[关机] 当前状态（{state}）不允许启动新的任务')
             return None
         self._power_round_seq += 1
         round_id = self._power_round_seq
         bound = self._power.begin_round(round_id)
         self._power_round_id = round_id
+        if batch is not None:
+            batch.batch_id = round_id
         self._power_attempt_reports = {}
         self._power_attempt_accounts = []
         self._power_attempt_error = False
         if bound:
-            print(f'[关机] 本轮已绑定关机预约（轮次 {round_id}），重试仍属于本轮')
+            print(f'[关机] 本批次已绑定关机预约（批次 {round_id}），重试仍属于本批次')
         return round_id
 
     # ── 循环执行（预约监控） ─────────────────────────────
@@ -582,6 +613,7 @@ class AccountPanel(ttk.Frame):
             self._start_schedule_monitor()
         else:
             self._stop_schedule_monitor()
+            self._abort_batch_without_manufacture('已取消循环执行，批次没有制造来源')
 
     def _replenish_watchdog(self):
         """2 点定时器：休眠到每天 2:00，检查补货条件"""
@@ -600,21 +632,11 @@ class AccountPanel(ttk.Frame):
             self._auto_replenish = self._load_auto_replenish()
             if not self._auto_replenish.get('enabled', False):
                 print('[补货] 自动补货未启用，跳过')
+                self._void_shutdown_batch_replenish()
                 continue
 
             print(f'[补货] 2:00 定时触发，检查调度状态...')
-
-            if (self._power_auto_closed.is_set()
-                    or self._power_snapshot().state != power_control.ShutdownController.IDLE):
-                print('[关机] 本轮已预约/已计划自动关机，跳过本次自动补货')
-                continue
-
-            if self._is_running:
-                print('[补货] 制造进行中，等制造完成后补货')
-                self._replenish_after_cycle = True
-            else:
-                print('[补货] 直接开始补货')
-                self._start_replenish_cycle()
+            self._handle_replenish_due()
 
     def _schedule_monitor_thread(self):
         """预约监控：等待 → 弹窗确认 → 启动一轮 → 重复"""
@@ -663,12 +685,19 @@ class AccountPanel(ttk.Frame):
                 if now_hour <= self._auto_run_hour:
                     print(f'[多账号] {self._auto_run_hour} 时前自动执行，跳过弹窗')
                 elif not self._confirm_next_cycle():
+                    self._abort_batch_without_manufacture('已取消本轮预约制造')
                     break
 
-                # 启动一轮制造
-                self._start_one_cycle()
+                # 到点：交给统一入口。存在关机批次时由批次状态机决定顺序
+                self._handle_manufacture_due()
 
-                # 等待本轮制造完成
+                # 这一轮到点是交给了关机批次，还是普通一轮？
+                # 若批次是“本轮已经开跑之后才选”的，则本轮不属于它，不能卡在等批次里。
+                batch_now = self._shutdown_batch
+                round_claims_batch = (batch_now is not None
+                                      and batch_now.manufacture_state != 'waiting_due')
+
+                # 等待本轮（含自动重试链）结束
                 while self._is_running:
                     if (self._user_stop or not self.loop_var.get()
                             or self._power_auto_closed.is_set()):
@@ -677,6 +706,13 @@ class AccountPanel(ttk.Frame):
 
                 if self._user_stop:
                     return
+
+                # 本轮属于关机批次：之后只等批次结束（等 T_C、2:00 补货或最终关机），
+                # 期间不再用 estimated_end 计算/启动下一轮制造。
+                if round_claims_batch and self._shutdown_batch is not None:
+                    if not self._wait_until_batch_finished():
+                        return
+                    continue
         finally:
             self.next_cycle_time = None
             self.after(0, lambda: self.status_label.config(text='预约已停止', foreground='gray'))
@@ -749,13 +785,23 @@ class AccountPanel(ttk.Frame):
             if self._power_auto_closed.is_set():
                 print('[关机] 上一轮已终结自动任务，不再自动开始下一轮')
                 return False
+            batch = self._shutdown_batch
+            if batch is not None and batch.manufacture_state not in (
+                    'waiting_due', 'due'):
+                print('[关机] 本批次只认一轮制造，不再启动下一轮')
+                return False
             round_id = self._begin_power_round()
             if round_id is None:
+                return False
+            if batch is not None and not batch.on_manufacture_started():
+                print('[关机] 批次状态不允许启动制造')
                 return False
         self._power_round_id = round_id
         if is_new_round:
             self._user_stop = False
             self.stop_event.clear()
+            if self._shutdown_batch is not None:
+                self._batch_job = 'manufacture'
         self._set_ui_running(True)
         self.scheduler_thread = threading.Thread(target=self._run_one_cycle, daemon=True)
         self.scheduler_thread.start()
@@ -784,14 +830,10 @@ class AccountPanel(ttk.Frame):
             self.loop_var.set(False)
 
         self._power_auto_closed.clear()
-        round_id = self._begin_power_round()
-        if round_id is None:
-            return
         self._user_stop = False
         self.stop_event.clear()
-        self._set_ui_running(True)
-        self.scheduler_thread = threading.Thread(target=self._run_one_cycle, daemon=True)
-        self.scheduler_thread.start()
+        if not self._start_one_cycle():
+            return
 
         # 启动补货看门狗（守护线程；是否补货由触发时的 auto_replenish.enabled 决定）
         self._replenish_watchdog_thread = threading.Thread(
@@ -816,13 +858,79 @@ class AccountPanel(ttk.Frame):
             self.btn_start.config(state=tk.NORMAL if can_start else tk.DISABLED)
         self.btn_stop.config(state=tk.NORMAL if running else tk.DISABLED)
 
-    def _login_and_navigate(self, account, wg_cfg, skip_step9=False):
+    @staticmethod
+    def _get_game_update_wait_seconds(wg_cfg):
+        """读取 wegame.wait_game_update；缺失/非数字/≤0 回退默认 3600 秒。"""
+        default = GAME_UPDATE_WAIT_DEFAULT
+        try:
+            value = int(wg_cfg.get('wait_game_update', default))
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else default
+
+    def _wait_for_game_update_ready(self, name, timeout):
+        """登录链步骤5：点击“更新”之后等待更新结束。
+
+        返回 ('launch', None) = 按钮已恢复“启动”，调用方应点击一次启动；
+        返回 ('window', hwnd) = 更新完成后游戏已自动启动，调用方直接进入步骤6；
+        返回 None = 用户停止或等待超时，调用方按导航失败处理。
+
+        每轮检查停止信号、游戏窗口是否已出现、按钮是否恢复“启动”。更新期间
+        按钮显示“更新/更新中/暂停”等任何其他状态都只继续等，不重复点击。
+        """
+        started = time.monotonic()
+        last_log_time = started
+        print(f'{name}: [更新] 已点击更新，等待游戏更新完成（最长 {timeout} 秒；'
+              f'按钮恢复“启动”或游戏窗口出现后继续）...')
+        while True:
+            if self._user_stop:
+                print(f'{name}: [更新] 用户停止，放弃等待游戏更新')
+                return None
+            hwnd = wegame_switcher.find_window(
+                wegame_switcher.GAME_CLASS, wegame_switcher.GAME_TITLE)
+            elapsed = time.monotonic() - started
+            if hwnd:
+                print(f'{name}: [更新] 游戏窗口已出现（已等 {elapsed:.1f} 秒），'
+                      f'视为更新完成并自动启动，不再点击启动')
+                return 'window', hwnd
+            try:
+                result = anchors.detect_launch_button_state()
+            except Exception as exc:
+                result = anchors.LaunchButtonStateResult('unknown', f'检测异常: {exc}')
+            now = time.monotonic()
+            elapsed = now - started
+            if result.ok and result.state == 'launch':
+                print(f'{name}: [更新] 按钮已恢复“启动”（已等 {elapsed:.1f} 秒）；'
+                      f'{result.detail}')
+                return 'launch', None
+            if elapsed >= timeout:
+                print(f'{name}: [更新] 等待游戏更新超时（{timeout} 秒、'
+                      f'已等 {elapsed:.1f} 秒）；最后结果：{result.detail}')
+                debug_capture.snapshot(
+                    'anchor_timeout', phase='timeout',
+                    extra={'account': name, 'anchor': 'game_update',
+                           'elapsed': round(elapsed, 2), 'detail': result.detail})
+                return None
+            if now - last_log_time >= GAME_UPDATE_PROGRESS_LOG_INTERVAL:
+                print(f'{name}: [更新] 正在等待游戏更新（已等 {elapsed:.0f}/'
+                      f'{timeout} 秒）；最后结果：{result.detail}')
+                last_log_time = now
+            jitter_sleep(GAME_UPDATE_POLL_INTERVAL)
+
+    def _login_and_navigate(self, account, wg_cfg, skip_step9=False, wegame_hwnd=None):
         """步骤 1-9：完整登录导航流程，成功后返回 True。skip_step9=True 时不点击特勤处（补货用）
 
         登录链各等待点使用画面锚点轮询（core/anchors.py），不再“睡够固定秒数就动作”。
         WeGame/游戏内锚点超时使用代码内固定常量；锚点超时直接返回 False，不继续执行
         后续点击。wait_game_launch 是窗口出现 + 窗口可见的最晚预算，不再强制睡满；
         窗口可见后立即轮询 OCR 语义锚点。
+
+        步骤4后等待的是“启动/更新按钮”的状态：按钮为“更新”时点击一次开始更新，
+        等待更新完成（按钮恢复“启动”或游戏自行启动）后继续原启动流程。更新等待
+        时长由 wg_cfg['wait_game_update'] 控制（默认 3600 秒）。
+
+        wegame_hwnd 为 activate_wegame() 返回的 WeGame 主窗口句柄；步骤 1 点击前后
+        用它识别“同 PID 的 no_active_wnd 窗口占着前台，首击只激活主窗口”的情况。
         """
         name = account.get('name', '未知')
         foreground_watch.set_game_hwnd(None)
@@ -848,9 +956,8 @@ class AccountPanel(ttk.Frame):
         # 步骤 1：点击切换账号按钮（可选）
         switch_btn = wg_cfg.get('switch_account_btn_pos')
         if switch_btn:
-            print(f'{name}: 步骤1 点击切换账号 {switch_btn}')
-            wegame_switcher.click_account_management(switch_btn)
-            if not _wait('账号下拉面板展开', ui_anchor_timeout, anchors.check_account_list_open):
+            if not self._click_switch_account_and_wait_panel(
+                    name, switch_btn, wegame_hwnd, ui_anchor_timeout):
                 return False
 
         _capture('login_02_before_click_account')
@@ -898,38 +1005,62 @@ class AccountPanel(ttk.Frame):
         game_pos = wg_cfg.get('game_app_pos', [150, 400])
         wegame_switcher.click_game_app(game_pos)
 
-        if not _wait('WeGame 启动按钮', ui_anchor_timeout, anchors.check_launch_button):
+        button_state = _wait('WeGame 启动/更新按钮', ui_anchor_timeout,
+                             anchors.detect_launch_button_state)
+        if button_state is None:
             return False
 
-        _capture('login_05_before_click_launch')
-
-        # 步骤 5：点击启动按钮
+        # 步骤 5：按钮为“启动”直接点击；为“更新”时先点击一次开始更新，
+        # 等更新完成（按钮恢复“启动”或游戏自行启动）后再继续原启动流程。
         launch_pos = wg_cfg.get('launch_btn_pos', [960, 800])
-        print(f'{name}: 步骤5 点击启动 {launch_pos}')
-        wegame_switcher.click_launch_btn(launch_pos)
+        prefound_hwnd = None
+        if button_state.state == 'update':
+            _capture('login_05_before_click_update')
+            print(f'{name}: 步骤5 检测到“更新”按钮，点击开始更新 {launch_pos}')
+            wegame_switcher.click_launch_btn(launch_pos)
+            wait_update = self._get_game_update_wait_seconds(wg_cfg)
+            outcome = self._wait_for_game_update_ready(name, wait_update)
+            if outcome is None:
+                return False
+            kind, prefound_hwnd = outcome
+            if kind == 'window':
+                # 更新完成后游戏已自动启动：不再点击 WeGame 上的启动按钮。
+                launch_start = time.monotonic()
+            else:
+                _capture('login_05_before_click_launch')
+                print(f'{name}: 步骤5 更新完成，点击启动 {launch_pos}')
+                wegame_switcher.click_launch_btn(launch_pos)
+                launch_start = time.monotonic()
+        else:
+            _capture('login_05_before_click_launch')
+            print(f'{name}: 步骤5 点击启动 {launch_pos}')
+            wegame_switcher.click_launch_btn(launch_pos)
+            launch_start = time.monotonic()
 
         # 步骤 6：等待游戏加载 → 点击烽火地带模式
         # wait_game_launch 是窗口出现 + 窗口可见的最晚预算，不再强制睡满：
         # ① 轮询直到窗口出现；② 只用 IsWindowVisible 等窗口显示（1s 轮询）；
         # ③ 可见且确认前台后，立即开始 OCR 语义锚点轮询，命中即点击。
         wait_launch = int(wg_cfg.get('wait_game_launch', 80))
-        launch_start = time.monotonic()
         load_deadline = launch_start + wait_launch + game_anchor_timeout
         print(f'{name}: 等待游戏加载（最长 {wait_launch} 秒）...')
-        hwnd = None
-        while time.monotonic() - launch_start < wait_launch:
-            if self._user_stop:
-                print(f'{name}: 用户停止')
-                return False
-            hwnd = wegame_switcher.find_window(wegame_switcher.GAME_CLASS, wegame_switcher.GAME_TITLE)
-            if hwnd:
-                elapsed = time.monotonic() - launch_start
-                print(f'{name}: 游戏窗口已出现（耗时 {elapsed:.1f} 秒），等待窗口可见...')
-                break
-            elapsed = int(time.monotonic() - launch_start)
-            if elapsed > 0 and elapsed % 10 == 0:
-                print(f'{name}: 等待游戏启动 {elapsed}/{wait_launch} 秒...')
-            jitter_sleep(1)
+        hwnd = prefound_hwnd
+        if hwnd:
+            print(f'{name}: 游戏已随更新完成自动启动，跳过等待窗口出现，直接等待窗口可见...')
+        else:
+            while time.monotonic() - launch_start < wait_launch:
+                if self._user_stop:
+                    print(f'{name}: 用户停止')
+                    return False
+                hwnd = wegame_switcher.find_window(wegame_switcher.GAME_CLASS, wegame_switcher.GAME_TITLE)
+                if hwnd:
+                    elapsed = time.monotonic() - launch_start
+                    print(f'{name}: 游戏窗口已出现（耗时 {elapsed:.1f} 秒），等待窗口可见...')
+                    break
+                elapsed = int(time.monotonic() - launch_start)
+                if elapsed > 0 and elapsed % 10 == 0:
+                    print(f'{name}: 等待游戏启动 {elapsed}/{wait_launch} 秒...')
+                jitter_sleep(1)
 
         if not hwnd:
             print(f'{name}: 游戏窗口未找到，跳过')
@@ -1071,6 +1202,13 @@ class AccountPanel(ttk.Frame):
         except Exception:
             return False
 
+    def _get_foreground_hwnd(self):
+        """当前前台窗口的 hwnd；获取失败时返回 0。"""
+        try:
+            return int(win32gui.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+
     def _foreground_description(self):
         """前台窗口的调试描述：hwnd/pid/进程/类名/标题/visible/iconic。"""
         try:
@@ -1100,6 +1238,52 @@ class AccountPanel(ttk.Frame):
                     f'class={fg_class} visible={fg_visible} iconic={fg_iconic}')
         except Exception as exc:
             return f'<获取失败: {exc}>'
+
+    def _click_switch_account_and_wait_panel(self, name, switch_pos, wegame_hwnd, timeout):
+        """步骤 1：点击“切换账号”并等待账号下拉面板展开。
+
+        实测点击前的前台窗口可能是同一 wegame.exe 进程的另一个窗口
+        （#32770 "no_active_wnd"）——bring_to_foreground 仅比较 PID，会把它
+        误判为 WeGame 主窗口已置前。这种状态下第一次点击只会激活 WeGame
+        主窗口，不会展开下拉面板。若观察到“点击前前台不是主窗口、点击后
+        变成主窗口”，先确认面板确实未展开，再补点一次，避免把整个超时
+        预算都花在一次只用于激活窗口的点击上。
+        """
+        fg_before = self._get_foreground_hwnd()
+        if wegame_hwnd is not None and fg_before != wegame_hwnd:
+            print(f'{name}: 步骤1 点击前 WeGame 主窗口不在前台'
+                  f'（当前：{self._foreground_description()}）；'
+                  f'若本次点击只激活主窗口，将在面板未展开时补点一次')
+        print(f'{name}: 步骤1 点击切换账号 {switch_pos}')
+        wegame_switcher.click_account_management(switch_pos)
+        fg_after = self._get_foreground_hwnd()
+        activation_only = (
+            wegame_hwnd is not None
+            and fg_before != wegame_hwnd
+            and fg_after == wegame_hwnd
+        )
+        if activation_only:
+            # click_account_management 已等 1s；再给面板一点渲染时间，
+            # 只有确认未展开才补点，避免把刚展开的面板点关。
+            opened = self._check_account_list_open_quiet()
+            if opened is not None and not opened.ok:
+                jitter_sleep(1.0)
+                opened = self._check_account_list_open_quiet()
+            if opened is None or not opened.ok:
+                print(f'{name}: 第 1 次点击只把 WeGame 主窗口切到前台、面板未展开'
+                      f'（点击前前台={fg_before}，点击后前台={fg_after}），补点一次切换账号')
+                wegame_switcher.click_account_management(switch_pos)
+        return self._wait_for_anchor(
+            name, '账号下拉面板展开', timeout,
+            anchors.check_account_list_open) is not None
+
+    @staticmethod
+    def _check_account_list_open_quiet():
+        """补点前检查面板是否已经展开；检测异常按“未展开”处理（不留悬空异常）。"""
+        try:
+            return anchors.check_account_list_open()
+        except Exception:
+            return None
 
     def _target_window_state(self, hwnd):
         """目标游戏窗口的 visible/iconic 状态（置前日志用）。"""
@@ -1306,7 +1490,7 @@ class AccountPanel(ttk.Frame):
         self._refresh_power_ui()
         self.after(1000, self._poll_next_cycle)
 
-    # ── 下一轮制造完成后自动关机（界面胶水） ────────────
+    # ── 自动关机（A/B 关机方式与界面胶水） ──────────────
 
     def _power_snapshot(self):
         return self._power.snapshot()
@@ -1315,11 +1499,30 @@ class AccountPanel(ttk.Frame):
         """单账号启动等入口在预约等待/已订阅关机时禁止启动。"""
         return self._power_snapshot().state != power_control.ShutdownController.IDLE
 
+    @staticmethod
+    def _power_mode_label(mode):
+        for code, label in POWER_MODE_LABELS:
+            if code == mode:
+                return label
+        return POWER_MODE_LABELS[0][1]
+
+    @staticmethod
+    def _power_mode_from_label(label):
+        for code, text in POWER_MODE_LABELS:
+            if text == label:
+                return code
+        return None
+
     def _prepare_power_close(self):
         """关闭窗口前阻止迟到结果；已经交给 Windows 的计划明确保留。"""
         before = self._power_snapshot().state
         self._power_auto_closed.set()
         self._power.close()
+        with self._batch_lock:
+            self._shutdown_batch = None
+            self._power_mode = ''
+            self._batch_job = None
+        self._wake_batch_timer()
         after = self._power_snapshot()
         if after.state == power_control.ShutdownController.SCHEDULED:
             print('[关机] 关闭程序不会取消已建立的 Windows 关机计划；'
@@ -1333,14 +1536,22 @@ class AccountPanel(ttk.Frame):
         snap = self._power_snapshot()
         state = snap.state
         ctl = power_control.ShutdownController
-        self._power_var.set(state in (ctl.ARMED, ctl.BOUND))
-        self.power_check.config(
-            state=tk.DISABLED if state in (ctl.SCHEDULING, ctl.SCHEDULED) else tk.NORMAL)
+        if state == ctl.IDLE and self._power_mode != '':
+            # 取消/失败/完成后不保留旧的选择
+            self._power_mode = ''
+        self._power_mode_var.set(self._power_mode_label(self._power_mode))
+        self.power_mode_box.config(
+            state=tk.DISABLED if state in (ctl.SCHEDULING, ctl.SCHEDULED) else 'readonly')
 
         if state == ctl.ARMED:
-            self.power_status_label.config(text='等待下一轮开始', foreground='blue')
+            extra = '（本轮需制造 + 2:00 补货）' if self._power_mode == shutdown_batch.MODE_B else ''
+            self.power_status_label.config(text='等待下一轮开始' + extra, foreground='blue')
         elif state == ctl.BOUND:
-            self.power_status_label.config(text='已预约本轮：运行结束后 5 分钟关机', foreground='blue')
+            if self._power_mode == shutdown_batch.MODE_B:
+                text = '已预约：制造完成且 2:00 补货完成后 5 分钟关机'
+            else:
+                text = '已预约：制造完成后 5 分钟关机'
+            self.power_status_label.config(text=text, foreground='blue')
         elif state == ctl.SCHEDULING:
             self.power_status_label.config(text='正在向 Windows 提交关机计划...', foreground='orange')
         elif state == ctl.SCHEDULED and snap.target is not None:
@@ -1372,24 +1583,305 @@ class AccountPanel(ttk.Frame):
             can_start = state in (ctl.IDLE, ctl.ARMED)
             self.btn_start.config(state=tk.NORMAL if can_start else tk.DISABLED)
 
-    def _on_power_toggle(self):
-        want = self._power_var.get()
+    # ── 关机批次（A / B 两种关机方式） ─────────────────
+
+    def _on_power_mode_change(self):
+        """下拉选择关机方式：关闭 / A：制造完成后 / B：制造完成且补货完成后。"""
         ctl = power_control.ShutdownController
-        if want:
-            if self._power.arm_next_round():
-                print('[关机] 已预约：下一轮多账号任务结束后 5 分钟自动关机')
-            else:
-                print(f'[关机] 当前状态（{self._power_snapshot().state}）不能新增预约')
-        else:
-            state = self._power_snapshot().state
+        label = self._power_mode_var.get()
+        mode = self._power_mode_from_label(label)
+        if mode is None:
+            self._refresh_power_ui()
+            return
+        state = self._power_snapshot().state
+        if mode == self._power_mode:
+            return
+
+        if mode == '':
             if state in (ctl.ARMED, ctl.BOUND):
-                if self._power.cancel_reservation():
-                    print('[关机] 已撤销尚未提交给 Windows 的预约')
-                    if state == ctl.BOUND:
-                        print('[关机] 本轮继续执行，但结束后不再自动关机')
+                self._cancel_shutdown_reservation()
             elif state in (ctl.SCHEDULING, ctl.SCHEDULED):
-                print('[关机] 计划已交给 Windows 或正在提交，请使用“取消关机”')
+                print('[关机] 关机计划已提交或正在提交，不能用切换方式取消，请使用“取消关机”')
+            else:
+                self._power_mode = ''
+            self._refresh_power_ui()
+            return
+
+        if state == ctl.IDLE:
+            if not self._power.arm_next_round():
+                print(f'[关机] 当前状态（{state}）不能新增预约')
+                self._refresh_power_ui()
+                return
+            self._start_new_shutdown_batch(mode)
+        elif state == ctl.ARMED:
+            # 尚未绑定本轮：允许在 A/B 之间改选（撤旧预约后重新武装）
+            if not self._power.cancel_reservation():
+                self._refresh_power_ui()
+                return
+            self._shutdown_batch = None
+            self._wake_batch_timer()
+            if not self._power.arm_next_round():
+                self._power_mode = ''
+                self._refresh_power_ui()
+                return
+            self._start_new_shutdown_batch(mode)
+        else:
+            print('[关机] 本轮已绑定关机预约或已计划关机，不能切换关机方式；请先取消')
         self._refresh_power_ui()
+
+    def _start_new_shutdown_batch(self, mode):
+        """选 A/B 成功后建立批次计划；此时控制器仍为 armed，首项任务启动时才绑定。"""
+        try:
+            enabled = bool(self._load_auto_replenish().get('enabled', False))
+            batch = shutdown_batch.ShutdownBatch(
+                mode, now=datetime.now(), replenish_enabled=enabled)
+        except Exception as e:
+            print(f'[关机] 创建关机批次失败：{e}')
+            self._power_mode = ''
+            self._shutdown_batch = None
+            return None
+        with self._batch_lock:
+            self._shutdown_batch = batch
+            self._batch_job = None
+            self._power_mode = mode
+        if mode == shutdown_batch.MODE_B:
+            if batch.replenish_at is not None:
+                print(f'[关机] 已选择 B（制造完成且补货完成后关机）：'
+                      f'本批 02:00 补货 {batch.replenish_at:%m-%d %H:%M}')
+            else:
+                print('[关机] 已选择 B：自动补货未启用，本批没有补货义务')
+        else:
+            print('[关机] 已选择 A（制造完成后关机）')
+        self._ensure_batch_timer()
+        return batch
+
+    def _cancel_shutdown_reservation(self):
+        """撤销尚未提交的关机预约并解除批次；正在执行的任务不会被打断。"""
+        ctl = power_control.ShutdownController
+        state = self._power_snapshot().state
+        if state not in (ctl.ARMED, ctl.BOUND):
+            return False
+        if not self._power.cancel_reservation():
+            return False
+        with self._batch_lock:
+            self._shutdown_batch = None
+            self._power_mode = ''
+            self._batch_job = None
+        self._wake_batch_timer()
+        print('[关机] 已撤销尚未提交的关机预约（正在执行的任务继续，之后按原流程调度）')
+        return True
+
+    def _wake_batch_timer(self):
+        self._batch_timer_wake.set()
+
+    def _ensure_batch_timer(self):
+        """按需启动批次截止定时器线程（没有 deadline 时只等事件唤醒）。"""
+        with self._batch_lock:
+            if self._shutdown_batch is None:
+                self._batch_timer_wake.set()
+                return
+            alive = (self._batch_timer_thread is not None
+                     and self._batch_timer_thread.is_alive())
+            if not alive:
+                self._batch_timer_thread = threading.Thread(
+                    target=self._shutdown_batch_timer_loop, daemon=True,
+                    name='shutdown-batch-timer')
+                self._batch_timer_thread.start()
+            else:
+                self._batch_timer_wake.set()
+
+    def _shutdown_batch_timer_loop(self):
+        """等到批次状态机的下一个截止时刻（当前只用于“下一轮预约时间”）。"""
+        while True:
+            with self._batch_lock:
+                batch = self._shutdown_batch
+                if batch is None:
+                    self._batch_timer_thread = None
+                    return
+                deadline = batch.next_deadline()
+            if deadline is None:
+                self._batch_timer_wake.wait()
+                self._batch_timer_wake.clear()
+                continue
+            delay = (deadline - datetime.now()).total_seconds()
+            if delay > 0:
+                self._batch_timer_wake.wait(delay)
+                self._batch_timer_wake.clear()
+                continue
+            with self._batch_lock:
+                batch = self._shutdown_batch
+                if batch is None:
+                    continue
+                if batch.manufacture_state != 'waiting_complete':
+                    continue
+                if not batch.on_manufacture_completed():
+                    continue
+                print('[关机] 已到下一轮预约时间，本轮制造视为完成，继续检查关机条件')
+                self._pump_shutdown_batch_locked()
+
+    def _pump_shutdown_batch_locked(self, *, ignore_running=False):
+        """按状态机推进一步（调用方需持有 _batch_lock）。
+
+        返回 'started' / 'finished' / 'waiting' / 'idle'，供调用方决定 UI 收尾。
+        """
+        batch = self._shutdown_batch
+        if batch is None:
+            return 'idle'
+        if self._batch_job is not None:
+            return 'waiting'
+        # 普通（非批次）任务还在跑时不要并发启动批次任务；从任务 finally 里
+        # 推进时（本线程即旧任务线程）由调用方传 ignore_running=True 跳过此检查。
+        if not ignore_running and self._is_running:
+            return 'waiting'
+        action = batch.next_action()
+        if action == shutdown_batch.ACTION_START_REPLENISH:
+            if self._start_batch_replenish_locked(batch):
+                return 'started'
+            return 'waiting'
+        if action == shutdown_batch.ACTION_START_MANUFACTURE:
+            if self._start_one_cycle():
+                return 'started'
+            print('[关机] 启动本轮制造失败，批次按失败结束（不关机）')
+            batch.on_manufacture_failed()
+            self._finish_shutdown_batch_locked(batch, reason='启动制造失败')
+            return 'finished'
+        if action == shutdown_batch.ACTION_FINISH:
+            self._finish_shutdown_batch_locked(batch)
+            return 'finished'
+        return 'waiting'
+
+    def _start_batch_replenish_locked(self, batch):
+        """启动属于关机批次的一次补货（允许 ARMED/BOUND；手动补货入口不变）。"""
+        state = self._power_snapshot().state
+        ctl = power_control.ShutdownController
+        if state == ctl.ARMED:
+            round_id = self._begin_power_round()
+            if round_id is None:
+                return False
+        elif state != ctl.BOUND:
+            print(f'[关机] 当前状态（{state}）不允许启动批次补货')
+            return False
+        if not batch.on_replenish_started():
+            print('[关机] 批次状态不允许启动补货')
+            return False
+        self._batch_job = 'replenish'
+        self._user_stop = False
+        self.stop_event.clear()
+        print('[补货] 关机批次：开始补货（完成后继续制造/关机）')
+        self._set_ui_running(True)
+        self.scheduler_thread = threading.Thread(
+            target=self._run_replenish_cycle, daemon=True)
+        self.scheduler_thread.start()
+        return True
+
+    def _finish_shutdown_batch_locked(self, batch, reason=''):
+        """批次终结：只在这里结算一次关机控制器。"""
+        success = batch.succeeded()
+        self._batch_job = None
+        try:
+            result = self._power.finish_round(
+                batch.batch_id, success=success, reason=reason)
+        except Exception as exc:
+            print(f'[关机] 批次结算异常: {exc}')
+            result = None
+        if result is not None and result.handled:
+            # 先置自动结束事件，再清批次，避免预约监控在提交期间又开始下一轮。
+            self._power_auto_closed.set()
+            self._shutdown_batch = None
+            self._power_mode = ''
+            self._batch_timer_wake.set()
+            self._replenish_after_cycle = False
+            if result.scheduled:
+                print(f'[关机] 本批条件已全部满足，Windows 已接受关机计划：'
+                      f'{result.target:%Y-%m-%d %H:%M:%S}（完成时刻 + 5 分钟）')
+            else:
+                print(f'[关机] 未安排关机：{result.message}')
+            self.after(0, lambda r=result: self._on_power_result_ui(r))
+        else:
+            self._shutdown_batch = None
+            self._power_mode = ''
+            self._batch_timer_wake.set()
+            print('[关机] 批次已结束，但关机预约未处理（可能已被取消）')
+            self.after(0, self._on_scheduler_stopped)
+
+    def _handle_manufacture_due(self):
+        """预约监控到点：无关机批次时启动普通一轮；有批次时交给状态机。"""
+        with self._batch_lock:
+            batch = self._shutdown_batch
+            if batch is None:
+                self._start_one_cycle()
+                return
+            if batch.on_manufacture_due():
+                print('[多账号] 已到下一轮预约时间，交由关机批次处理')
+            self._pump_shutdown_batch_locked()
+
+    def _handle_replenish_due(self):
+        """2:00 自动补货到点：B 批次纳入批次；否则沿用原规则。"""
+        with self._batch_lock:
+            batch = self._shutdown_batch
+            if batch is not None:
+                if batch.replenish_state in ('waiting', 'due'):
+                    batch.on_replenish_due()
+                    print('[补货] 2:00 到点：已纳入关机批次，按批次顺序处理')
+                    self._pump_shutdown_batch_locked()
+                else:
+                    print('[关机] 本轮已预约/已计划自动关机，跳过本次自动补货')
+                return
+
+            if (self._power_auto_closed.is_set()
+                    or self._power_snapshot().state != power_control.ShutdownController.IDLE):
+                print('[关机] 本轮已预约/已计划自动关机，跳过本次自动补货')
+                return
+            if self._is_running:
+                print('[补货] 制造进行中，等制造完成后补货')
+                self._replenish_after_cycle = True
+            else:
+                print('[补货] 直接开始补货')
+                self._start_replenish_cycle()
+
+    def _void_shutdown_batch_replenish(self):
+        """自动补货未启用时：B 批次不再等这次 2:00 补货。"""
+        with self._batch_lock:
+            batch = self._shutdown_batch
+            if batch is None:
+                return
+            if batch.void_replenish():
+                print('[补货] 自动补货未启用：本批次不再等待 2:00 补货')
+                self._pump_shutdown_batch_locked()
+
+    def _abort_batch_without_manufacture(self, reason):
+        """循环执行被取消/弹窗拒绝：还没有制造轮的批次无法完成 → 不关机并清理。"""
+        with self._batch_lock:
+            batch = self._shutdown_batch
+            if batch is None:
+                return
+            if batch.manufacture_state not in ('waiting_due', 'due'):
+                return
+            ctl = power_control.ShutdownController
+            state = self._power_snapshot().state
+            if state == ctl.ARMED:
+                self._power.cancel_reservation()
+                self._shutdown_batch = None
+                self._power_mode = ''
+                self._batch_timer_wake.set()
+                print(f'[关机] {reason}：已撤销本批关机预约（不关机）')
+            else:
+                batch.on_manufacture_failed()
+                self._finish_shutdown_batch_locked(batch, reason=reason)
+
+    def _wait_until_batch_finished(self):
+        """预约监控交出本轮后只等批次终结/取消，不再计算下一轮。
+
+        返回 False 表示用户停止或取消循环执行（监控应退出）；
+        批次结束（`_power_auto_closed`）或被取消（批次为 None）返回 True。
+        """
+        while not self._power_auto_closed.is_set():
+            if self._user_stop or not self.loop_var.get():
+                return False
+            if self._shutdown_batch is None:
+                return True
+            jitter_sleep(1)
+        return True
 
     def _cancel_power_shutdown(self):
         snap = self._power_snapshot()
@@ -1494,7 +1986,8 @@ class AccountPanel(ttk.Frame):
                 self.after(0, lambda n=name: self.status_label.config(text=f'{n}: 登录中...', foreground='blue'))
 
                 # 激活 WeGame
-                if not wegame_switcher.activate_wegame(wg_cfg.get('wegame_path', '')):
+                wegame_hwnd = wegame_switcher.activate_wegame(wg_cfg.get('wegame_path', ''))
+                if not wegame_hwnd:
                     print(f'{name}: 无法找到/启动 WeGame，跳过')
                     self.after(0, lambda n=name: self.status_label.config(text=f'{n}: WeGame 不可用', foreground='red'))
                     self._cycle_has_failure = True
@@ -1517,7 +2010,7 @@ class AccountPanel(ttk.Frame):
                     print(f'{name}: 获取前台进程信息失败: {e}')
 
                 # 步骤 1-9：登录 + 导航到特勤处
-                if not self._login_and_navigate(account, wg_cfg):
+                if not self._login_and_navigate(account, wg_cfg, wegame_hwnd=wegame_hwnd):
                     print(f'{name}: 导航失败，跳过')
                     self.after(0, lambda n=name: self.status_label.config(text=f'{n}: 导航失败', foreground='red'))
                     self._cycle_has_failure = True
@@ -1654,6 +2147,38 @@ class AccountPanel(ttk.Frame):
                     problems.append(f'{name}: {why}')
             if problems:
                 success = False
+
+            # 只处理“以本批次启动的制造轮”；勾选关机时已在运行的那一轮不追溯。
+            batch = self._shutdown_batch if self._batch_job == 'manufacture' else None
+            if batch is not None:
+                # 本轮脚本已结束，之后交给关机批次状态机：
+                # 等“下一轮预约时间”当作制造完成 / 等 2:00 补货 / 最后预约关机。
+                with self._batch_lock:
+                    self._batch_job = None
+                    if success:
+                        try:
+                            next_ts = self._calc_next_cycle_time(self._power_attempt_accounts)
+                            complete_at = datetime.fromtimestamp(next_ts)
+                        except Exception as exc:
+                            print(f'[关机] 计算下一轮预约时间失败（{exc}），视为本轮制造完成')
+                            complete_at = datetime.now()
+                        if batch.on_manufacture_script_succeeded(complete_at):
+                            print(f'[关机] 本轮制造脚本完成；下一轮预约时间 '
+                                  f'{complete_at:%m-%d %H:%M:%S} 视为制造完成')
+                        else:
+                            print('[关机] 批次状态异常：无法登记本轮制造完成时刻')
+                        self._ensure_batch_timer()
+                        self._batch_timer_wake.set()
+                        outcome = self._pump_shutdown_batch_locked(ignore_running=True)
+                        if outcome not in ('started', 'finished'):
+                            self.after(0, self._on_scheduler_stopped)
+                    else:
+                        batch.on_manufacture_failed()
+                        self._finish_shutdown_batch_locked(
+                            batch, reason='；'.join(problems) or '本轮制造未正常完成')
+                return
+
+            # 以下为无活动关机批次的原有路径
             power_result = self._power.finish_round(
                 self._power_round_id, success=success,
                 reason='；'.join(problems))
@@ -1681,6 +2206,12 @@ class AccountPanel(ttk.Frame):
             else:
                 self.after(0, self._on_scheduler_stopped)
 
+            # 批次可能是本轮已经开跑之后才选的（本轮不属于它）。若它已有
+            # 待办（如 2:00 补货已到点），在本轮结束后接着推进它。
+            if self._shutdown_batch is not None and self._batch_job is None:
+                with self._batch_lock:
+                    self._pump_shutdown_batch_locked(ignore_running=True)
+
     def _start_replenish_cycle(self):
         """启动补货循环"""
         if self._is_running:
@@ -1699,6 +2230,7 @@ class AccountPanel(ttk.Frame):
 
     def _run_replenish_cycle(self):
         """补货循环：遍历所有启用账号，登录 -> 补货 -> 退出"""
+        failed = False
         try:
             self._load_accounts()
             accounts = [a for a in self.accounts if a.get('enabled', True)]
@@ -1706,6 +2238,7 @@ class AccountPanel(ttk.Frame):
 
             if not accounts:
                 print('[补货] 没有已启用的账号')
+                failed = True
                 return
 
             self._start_foreground_watch()
@@ -1729,8 +2262,10 @@ class AccountPanel(ttk.Frame):
                     text=f'{n}: 登录中（补货）...', foreground='blue'))
 
                 # 激活 WeGame
-                if not wegame_switcher.activate_wegame(wg_cfg.get('wegame_path', '')):
+                wegame_hwnd = wegame_switcher.activate_wegame(wg_cfg.get('wegame_path', ''))
+                if not wegame_hwnd:
                     print(f'{name}: 无法找到/启动 WeGame，跳过')
+                    failed = True
                     self.after(0, lambda n=name: self.status_label.config(
                         text=f'{n}: WeGame 不可用', foreground='red'))
                     continue
@@ -1739,8 +2274,10 @@ class AccountPanel(ttk.Frame):
                     return
 
                 # 步骤 1-8：登录导航（跳过步骤9点击特勤处，由补货流程自行导航）
-                if not self._login_and_navigate(account, wg_cfg, skip_step9=True):
+                if not self._login_and_navigate(
+                        account, wg_cfg, skip_step9=True, wegame_hwnd=wegame_hwnd):
                     print(f'{name}: 导航失败，跳过')
+                    failed = True
                     self.after(0, lambda n=name: self.status_label.config(
                         text=f'{n}: 导航失败', foreground='red'))
                     continue
@@ -1753,6 +2290,7 @@ class AccountPanel(ttk.Frame):
                     replenishment.do_replenish_materials(replenish_coords, threshold, qty)
                 except Exception as e:
                     print(f'{name}: 补货异常: {e}')
+                    failed = True
 
                 # 退出游戏
                 print(f'{name}: 退出游戏')
@@ -1774,9 +2312,34 @@ class AccountPanel(ttk.Frame):
 
         except Exception as e:
             print(f'[补货] 异常: {e}')
+            failed = True
         finally:
             self._stop_foreground_watch()
+            self._finish_replenish_job(not failed and not self._user_stop)
+
+    def _finish_replenish_job(self, success):
+        """补货线程 finally：批次内通知状态机并继续；批次外保持原 UI 收尾。"""
+        with self._batch_lock:
+            was_batch_job = (self._batch_job == 'replenish')
+            if was_batch_job:
+                self._batch_job = None
+            batch = self._shutdown_batch
+            if was_batch_job and batch is not None and batch.replenish_state == 'running':
+                batch.on_replenish_finished(bool(success))
+                if success:
+                    print('[补货] 关机批次的补货已完成')
+                else:
+                    print('[关机] 本批补货未成功，批次结束且不安排关机')
+                outcome = self._pump_shutdown_batch_locked(ignore_running=True)
+                if outcome not in ('started', 'finished'):
+                    self.after(0, self._on_scheduler_stopped)
+                return
+            # 手动补货 / 批次已被取消或终结：沿用原来的 UI 收尾
             self.after(0, self._on_scheduler_stopped)
+            # 批次可能是这次补货已经开跑之后才选的（这次补货不属于它）；
+            # 若它有已到点的待办，接着推进。
+            if batch is not None and self._batch_job is None:
+                self._pump_shutdown_batch_locked(ignore_running=True)
 
     def _exit_game(self, exit_method):
         """退出游戏（带超时强制结束，可被停止信号中断）"""
@@ -1815,6 +2378,9 @@ class AccountPanel(ttk.Frame):
 
     def _on_scheduler_stopped(self):
         """调度线程结束"""
+        if self._batch_job is not None:
+            # 批次状态机已经启动了下一项任务，不要把界面改回停止状态
+            return
         self._set_ui_running(False)
         if self._is_monitoring:
             self.status_label.config(text='预约等待中...', foreground='orange')

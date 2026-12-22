@@ -56,6 +56,8 @@ wegame:
     - 831
     - 58
   wait_game_launch: 83
+  # 步骤5 遇到“更新”按钮时点击开始更新，等待更新完成的最长秒数（缺失/≤0 用默认 3600）
+  wait_game_update: 3600
   # 历史遗留字段，当前代码不读取（保留以兼容旧配置）
   craft_start_wait: 70
   # 退出方式：alt_f4 / wm_close / taskkill（GUI 不显示，手动编辑）

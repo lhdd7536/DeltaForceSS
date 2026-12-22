@@ -183,12 +183,16 @@ def restore_window(hwnd):
           f'SwitchToThisWindow 后立即前台={_describe_foreground()}')
 
 
-def bring_to_foreground(hwnd):
+def bring_to_foreground(hwnd, require_exact_hwnd=False):
     """
     将指定窗口置为前台。
     - 第1次：直接尝试 SwitchToThisWindow
     - 若失败：杀 GameInputSvc.exe（常见抢前台进程）后再试 1 次
     返回 True 表示成功，False 表示最终未能置前。
+
+    默认按“同 hwnd 或同 PID”判定成功（游戏窗口可能不是精确的顶层 hwnd）。
+    WeGame 必须传 require_exact_hwnd=True：同进程的 #32770 "no_active_wnd"
+    等窗口也会被“同 PID”判定误认为主窗口已在前台。
     """
     _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
 
@@ -196,7 +200,7 @@ def bring_to_foreground(hwnd):
         fg_hwnd = win32gui.GetForegroundWindow()
         if fg_hwnd and fg_hwnd == hwnd:
             return True
-        if fg_hwnd:
+        if fg_hwnd and not require_exact_hwnd:
             _, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
             return fg_pid == target_pid
         return False
@@ -320,7 +324,7 @@ def activate_wegame(wegame_path=None):
         jitter_sleep(1)
 
     if wegame_hwnd:
-        if bring_to_foreground(wegame_hwnd):
+        if bring_to_foreground(wegame_hwnd, require_exact_hwnd=True):
             print(f'[wegame] 成功置前')
         else:
             print(f'[wegame] 置前失败，继续执行')
@@ -344,7 +348,7 @@ def activate_wegame(wegame_path=None):
                 title = win32gui.GetWindowText(wegame_hwnd)
                 print(f'[wegame] 启动成功: "{title}"，等待 WeGame 初始化完成...')
                 jitter_sleep(3)  # 等待 WeGame 完全初始化后再置前
-                if bring_to_foreground(wegame_hwnd):
+                if bring_to_foreground(wegame_hwnd, require_exact_hwnd=True):
                     print(f'[wegame] 成功置前')
                 else:
                     print(f'[wegame] 置前失败，继续执行')

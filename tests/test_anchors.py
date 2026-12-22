@@ -1,5 +1,7 @@
 """画面锚点 / OCR 语义锚点测试（不依赖真实屏幕与游戏）"""
+import cv2
 import numpy as np
+import pytest
 
 from core import anchors
 
@@ -180,3 +182,102 @@ def test_find_text_anchor_skips_fragments_covered_by_confirmed_hit(monkeypatch):
     assert hit.score == 100.0
     assert len(calls) == 2
     assert sum('--psm 6' in c for c in calls) == 1
+
+
+def _orange_button_frame():
+    """合成深色背景上的橙色按钮（与真实按钮同尺寸同位置），返回 (BGR, 灰度)。"""
+    bgr = np.full((anchors.BASE_HEIGHT, anchors.BASE_WIDTH, 3), 30, dtype=np.uint8)
+    bgr[893:943, 1409:1669] = (47, 159, 255)  # BGR 橙色
+    return bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+def _fake_ocr(texts, confs=None, lefts=None):
+    confs = confs if confs is not None else [95] * len(texts)
+    lefts = lefts if lefts is not None else [10 + 30 * i for i in range(len(texts))]
+    return _ocr_data(
+        list(texts), lefts, [5] * len(texts), [20] * len(texts), [20] * len(texts), confs)
+
+
+def test_launch_button_state_template_hit_is_launch_without_ocr(monkeypatch):
+    gray = _base_frame()
+    _paste_template(gray, 'launch_button')
+
+    def fail_ocr(*args, **kwargs):
+        raise AssertionError('模板命中时不应再跑 OCR')
+
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data', fail_ocr)
+    result = anchors.detect_launch_button_state(gray=gray)
+    assert result.ok and result.state == 'launch'
+    assert result.label == '启动'
+
+
+def test_launch_button_state_detects_update_from_orange_button_ocr(monkeypatch):
+    bgr, gray = _orange_button_frame()
+    calls = []
+
+    def fake_ocr(image, lang=None, config=None, output_type=None):
+        calls.append((image.shape[:2], lang, config))
+        return _fake_ocr(['更', '新'], confs=[95, 92])
+
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data', fake_ocr)
+    result = anchors.detect_launch_button_state(gray=gray, bgr=bgr)
+    assert result.ok and result.state == 'update'
+    assert result.label == '更新'
+    assert result.label_score == 100.0
+    # 橙色掩码定位到的按钮 bbox 应与合成的按钮一致（而不是整块搜索窗）
+    assert result.bbox == (1409, 893, 260, 50)
+    assert result.center == (1539, 918)
+    assert len(calls) == 1
+    _, lang, config = calls[0]
+    assert lang == 'chi_sim' and '--psm 7' in config
+    # OCR 输入为按钮内区放大 2× 的二值图
+    inset = anchors.LAUNCH_LABEL_INSET
+    assert calls[0][0] == ((50 - 2 * inset) * 2, (260 - 2 * inset) * 2)
+
+
+@pytest.mark.parametrize('tokens,confs,expected', [
+    (['启', '动'], [95, 92], 'launch'),       # 模板失效时的 OCR 兜底
+    (['启动'], [95], 'launch'),
+    (['更', '新', '中'], [95, 92, 90], 'unknown'),  # 80 分，不能被当成“更新”
+    (['启', '动', '中'], [95, 92, 90], 'unknown'),
+    (['暂', '停'], [95, 92], 'unknown'),
+    (['火', '更', '新'], [95, 92, 90], 'update'),      # 图标等边缘噪声不阻止识别“更新”
+    (['立', '即', '更', '新'], [95, 92, 90, 90], 'update'),
+    (['暂', '停', '更', '新'], [95, 92, 90, 90], 'unknown'),  # 含进度词不能点
+    (['更', '新', '完', '成'], [95, 92, 90, 90], 'unknown'),
+    (['更', '新'], [10, 10], 'unknown'),       # 置信度不足
+    ([], [], 'unknown'),
+])
+def test_launch_button_state_label_classification(monkeypatch, tokens, confs, expected):
+    bgr, gray = _orange_button_frame()
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data',
+                        lambda *a, **k: _fake_ocr(tokens, confs=confs))
+    result = anchors.detect_launch_button_state(gray=gray, bgr=bgr)
+    assert result.state == expected
+    assert result.ok == (expected != 'unknown')
+
+
+def test_launch_button_state_requires_orange_button(monkeypatch):
+    """没有橙色按钮本体时，即使 OCR 能读出“更新”也不能当成可点击按钮。"""
+    bgr = np.full((anchors.BASE_HEIGHT, anchors.BASE_WIDTH, 3), 30, dtype=np.uint8)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    def fail_ocr(*args, **kwargs):
+        raise AssertionError('没有定位到按钮本体时不应跑 OCR')
+
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data', fail_ocr)
+    result = anchors.detect_launch_button_state(gray=gray, bgr=bgr)
+    assert result.state == 'unknown' and not result.ok
+    assert '橙色' in result.detail
+
+
+def test_launch_button_state_ocr_error_returns_unknown(monkeypatch):
+    bgr, gray = _orange_button_frame()
+
+    def broken_ocr(*args, **kwargs):
+        raise RuntimeError('tesseract 失败')
+
+    monkeypatch.setattr(anchors.pytesseract, 'image_to_data', broken_ocr)
+    result = anchors.detect_launch_button_state(gray=gray, bgr=bgr)
+    assert result.state == 'unknown' and not result.ok
+    assert 'OCR 失败' in result.detail and 'tesseract 失败' in result.detail

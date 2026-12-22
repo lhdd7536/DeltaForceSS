@@ -1,7 +1,8 @@
 """Windows 自动关机的计划、系统调用与一次性预约状态机。
 
-关机时刻只看**本轮多账号任务的运行结束时间 + 固定冗余**（不再依赖各账号的
-制造计时）：本轮跑到最后一个账号并退出 WeGame 后，再过 `GRACE_SECONDS` 秒关机。
+关机时刻只看**最后一项关机条件满足的时刻 + 固定冗余**。条件是什么
+（A：制造完成；B：制造完成且 2:00 补货完成）由 `gui/account_panel.py` 的
+关机批次状态机决定；本模块只在调用 `finish_round()` 时按“此刻 + 冗余”预约。
 
 本模块不依赖 tkinter。界面线程只读取快照或提交事件；实际 `shutdown.exe`
 调用由控制器串行化，测试可注入假后端，绝不执行真实关机。
@@ -15,11 +16,11 @@ import subprocess
 import threading
 
 
-# 本轮运行结束后等待多久关机（5 分钟）
+# 最后一项关机条件满足后等待多久关机（5 分钟）
 GRACE_SECONDS = 300
 MIN_NOTICE_SECONDS = 60
 MAX_DELAY_SECONDS = 315360000
-SHUTDOWN_COMMENT = "自动制造：本轮任务已结束，5 分钟后电脑将自动关机。可在 Force 自动制造中取消。"
+SHUTDOWN_COMMENT = "自动制造：本批任务已完成，5 分钟后电脑将自动关机。可在 Force 自动制造中取消。"
 
 
 @dataclass(frozen=True)
@@ -57,8 +58,8 @@ def plan_shutdown(now, *, grace_seconds=GRACE_SECONDS,
                   min_notice_seconds=MIN_NOTICE_SECONDS):
     """按“当前时刻 + 冗余”算出系统关机目标。
 
-    `now` 是本轮运行结束（最后一个账号处理完、退出 WeGame）的时刻；默认
-    加 5 分钟。冗余异常时退回最短提示时间，仍超出 Windows 定时范围则拒绝。
+    `now` 是最后一项关机条件满足（批次完成）的时刻；默认加 5 分钟。
+    冗余异常时退回最短提示时间，仍超出 Windows 定时范围则拒绝。
     """
 
     try:
@@ -133,8 +134,9 @@ class WindowsShutdownBackend:
 class ShutdownController:
     """一次性预约状态机。
 
-    状态：idle → armed（等待下一轮开始）→ bound（绑定到某轮）→ scheduling
-    → scheduled；任何提交失败或未满足条件都会清回 idle。
+    状态：idle → armed（等待本轮关机批次开始）→ bound（绑定到这一批）
+    → scheduling → scheduled；任何提交失败或未满足条件都会清回 idle。
+    `round_id` 是调用方给的“关机批次”标识；本控制器不关心批内有哪些工作。
     """
 
     IDLE = "idle"
@@ -200,10 +202,10 @@ class ShutdownController:
             return self._state == self.BOUND and self._round_id == round_id
 
     def finish_round(self, round_id, *, success=True, reason=""):
-        """终结绑定的逻辑轮并预约关机；自动重试时不能调用。
+        """终结绑定的关机批次并预约关机；自动重试时不能调用。
 
-        `success=False`（账号失败/异常/被停止）时不关机。成功时只按“此刻 +
-        `grace_seconds`”预约，与各账号的制造剩余时间无关。
+        `success=False`（账号失败/异常/被停止/补货失败）时不关机。成功时
+        只按“此刻 + `grace_seconds`”预约；调用时机由关机批次状态机决定。
         """
         with self._op_lock:
             with self._state_lock:

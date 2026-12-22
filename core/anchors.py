@@ -37,6 +37,20 @@ DEFAULT_MATCH_THRESHOLD = 0.88
 DEFAULT_TEXT_SCORE = 85
 MODE_KEYWORD = '烽火地带'
 
+# WeGame 启动按钮区域识别：颜色/形状不变，只有文字在“启动”和“更新”之间变化。
+# 橙色掩码用于定位按钮本体，OCR 只负责读出按钮文字。
+LAUNCH_BUTTON_LABELS = {'launch': '启动', 'update': '更新'}
+LAUNCH_BUTTON_LABEL_SCORE = 90.0
+# 按钮显示这些字样时属于更新/启动的进行中或异常状态，不能当成可点击的“更新”。
+LAUNCH_BUTTON_BLOCKED_WORDS = (
+    '更新中', '正在更新', '启动中', '正在启动', '下载', '暂停', '继续',
+    '取消', '停止', '重试', '失败', '完成', '等待',
+)
+LAUNCH_ORANGE_HSV_LOW = (10, 80, 150)
+LAUNCH_ORANGE_HSV_HIGH = (30, 255, 255)
+LAUNCH_ORANGE_MIN_AREA = 5000
+LAUNCH_LABEL_INSET = 8
+
 # 每个模板的搜索窗口（1920×1080 基准，x, y, w, h）。只在目标附近搜索，
 # 避免游戏/WeGame 其他位置出现相同文字或图标时误匹配。
 TEMPLATE_SPECS = {
@@ -122,6 +136,23 @@ class GameStateResult:
     detail: str
 
 
+@dataclass(frozen=True)
+class LaunchButtonStateResult:
+    """WeGame 右下角按钮的状态：launch=启动、update=更新、unknown=未确认。"""
+
+    state: str          # 'launch' / 'update' / 'unknown'
+    detail: str
+    bbox: tuple | None = None
+    center: tuple | None = None
+    label: str = ''
+    label_score: float = 0.0
+
+    @property
+    def ok(self):
+        """供 _wait_for_anchor 轮询：识别出可处理的按钮状态即视为命中。"""
+        return self.state != 'unknown'
+
+
 # ── 模板加载与匹配 ─────────────────────────────────────
 
 _template_cache: dict[str, np.ndarray] = {}
@@ -163,15 +194,23 @@ def clear_template_cache():
     _template_cache.clear()
 
 
-def grab_screen_gray_base():
-    """抓取当前主屏并归一化成 1920×1080 基准灰度图。"""
+def grab_screen_base():
+    """抓取当前主屏并归一化成 1920×1080 基准，返回 (BGR, 灰度)。
+
+    一次抓屏同时给模板/颜色定位和 OCR 使用，避免同一轮内两次抓屏。
+    """
     rgb = np.asarray(ImageGrab.grab())
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     height, width = bgr.shape[:2]
     if (width, height) != BASE_SIZE:
         interpolation = cv2.INTER_AREA if width > BASE_WIDTH else cv2.INTER_CUBIC
         bgr = cv2.resize(bgr, BASE_SIZE, interpolation=interpolation)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+
+def grab_screen_gray_base():
+    """抓取当前主屏并归一化成 1920×1080 基准灰度图。"""
+    return grab_screen_base()[1]
 
 
 def match_template(name, gray=None):
@@ -218,6 +257,147 @@ def check_game_app_tile(gray=None):
 def check_launch_button(gray=None):
     """步骤5：WeGame 游戏页“启动”按钮是否可见。"""
     return match_template('launch_button', gray)
+
+
+def _find_launch_button_region(bgr):
+    """在启动按钮搜索窗内用橙色掩码定位按钮本体（不依赖文字）。
+
+    返回 (bbox, detail)；未找到足够大的橙色连通域时 bbox 为 None。
+    """
+    sx, sy, sw, sh = TEMPLATE_SPECS['launch_button']['search']
+    x0 = max(0, sx)
+    y0 = max(0, sy)
+    x1 = min(BASE_WIDTH, sx + sw)
+    y1 = min(BASE_HEIGHT, sy + sh)
+    roi = bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    lower = np.array(LAUNCH_ORANGE_HSV_LOW, dtype=np.uint8)
+    upper = np.array(LAUNCH_ORANGE_HSV_HIGH, dtype=np.uint8)
+    mask = cv2.inRange(hsv, lower, upper)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    best_index = None
+    best_area = 0
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        if area > best_area:
+            best_area = area
+            best_index = index
+    if best_index is None or best_area < LAUNCH_ORANGE_MIN_AREA:
+        return None, (f'未找到足够大的橙色按钮区域（最大连通域 {best_area} 像素，'
+                      f'要求 ≥{LAUNCH_ORANGE_MIN_AREA}）')
+    bx = x0 + int(stats[best_index, cv2.CC_STAT_LEFT])
+    by = y0 + int(stats[best_index, cv2.CC_STAT_TOP])
+    bw = int(stats[best_index, cv2.CC_STAT_WIDTH])
+    bh = int(stats[best_index, cv2.CC_STAT_HEIGHT])
+    return (bx, by, bw, bh), f'橙色按钮区域 bbox=({bx},{by},{bw},{bh}) 面积={best_area}'
+
+
+def _ocr_launch_button_label(gray, bbox):
+    """OCR 已定位按钮内部的文字，返回 (label, detail)。
+
+    label 只保留规范化的中文，匹配交给调用方；“更新中”等额外文字不会被截断成“更新”。
+    """
+    bx, by, bw, bh = bbox
+    inset = LAUNCH_LABEL_INSET
+    x0 = max(0, bx + inset)
+    y0 = max(0, by + inset)
+    x1 = min(BASE_WIDTH, bx + bw - inset)
+    y1 = min(BASE_HEIGHT, by + bh - inset)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return '', '按钮区域过小，无法 OCR'
+    roi = gray[y0:y1, x0:x1]
+    _, binary = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    up = cv2.resize(binary, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+    data = pytesseract.image_to_data(
+        up, lang='chi_sim', config='--psm 7', output_type=pytesseract.Output.DICT)
+    tokens = []
+    for i, raw in enumerate(data.get('text', [])):
+        text = _norm_cn(raw)
+        if not text:
+            continue
+        conf = _conf_value(data, i)
+        if conf < 20:
+            continue
+        try:
+            left = float(data['left'][i])
+        except (KeyError, TypeError, ValueError, IndexError):
+            left = 0.0
+        tokens.append((left, text))
+    tokens.sort(key=lambda item: item[0])
+    label = ''.join(text for _, text in tokens)
+    if not label:
+        return '', 'OCR 未读到按钮文字'
+    return label, f'OCR 按钮文字“{label}”（{len(tokens)} 个 token）'
+
+
+def detect_launch_button_state(gray=None, bgr=None):
+    """步骤4后：识别 WeGame 右下角按钮是“启动”还是“更新”。
+
+    顺序：现有“⚡启动”整按钮模板命中即 launch；否则用颜色定位按钮本体，
+    再 OCR 按钮文字。先排除带“更新中/暂停/继续/下载/失败”等进度或异常词的
+    标签；其余标签与“启动/更新”做相似度比较（fuzz.partial_ratio ≥ 90 才接受，
+    可容忍按钮图标被 OCR 成边缘噪声字符），否则 unknown，调用方不会误点。
+
+    灰度/彩色图可显式传入（测试用）；不传时一次抓屏得到两者。只传 gray 时
+    仅能做模板匹配，模板未命中返回 unknown（不抓真实屏幕）。
+    """
+    if gray is None and bgr is None:
+        bgr, gray = grab_screen_base()
+    elif gray is None:
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+
+    launch = check_launch_button(gray)
+    if launch.ok:
+        return LaunchButtonStateResult(
+            'launch', f'启动按钮模板命中：{launch.detail}',
+            launch.bbox, launch.center, '启动', 100.0)
+
+    if bgr is None:
+        return LaunchButtonStateResult(
+            'unknown',
+            f'启动按钮模板未命中（score={launch.score:.3f}），且未提供彩色画面无法定位按钮',
+            launch.bbox, launch.center)
+
+    region, region_detail = _find_launch_button_region(bgr)
+    if region is None:
+        return LaunchButtonStateResult(
+            'unknown', f'启动按钮模板未命中（score={launch.score:.3f}）；{region_detail}',
+            launch.bbox, launch.center)
+
+    bx, by, bw, bh = region
+    center = (bx + bw // 2, by + bh // 2)
+    try:
+        label, ocr_detail = _ocr_launch_button_label(gray, region)
+    except Exception as exc:
+        return LaunchButtonStateResult(
+            'unknown', f'{region_detail}；按钮文字 OCR 失败: {exc}', region, center)
+
+    blocked = next((word for word in LAUNCH_BUTTON_BLOCKED_WORDS if word in label), None)
+    best_state = 'unknown'
+    best_keyword = ''
+    best_score = 0.0
+    if label and blocked is None:
+        for state, keyword in LAUNCH_BUTTON_LABELS.items():
+            score = float(fuzz.partial_ratio(label, keyword))
+            if score > best_score:
+                best_state, best_keyword, best_score = state, keyword, score
+    if blocked is not None:
+        return LaunchButtonStateResult(
+            'unknown',
+            f'{ocr_detail}；含进行中/异常字样“{blocked}”，不当作可点击的启动/更新；'
+            f'{region_detail}',
+            region, center, label, 0.0)
+    if label and best_score >= LAUNCH_BUTTON_LABEL_SCORE:
+        return LaunchButtonStateResult(
+            best_state,
+            f'{ocr_detail} 最接近“{best_keyword}” score={best_score:.1f}'
+            f'（阈值 {LAUNCH_BUTTON_LABEL_SCORE:.0f}）；{region_detail}',
+            region, center, label, best_score)
+    return LaunchButtonStateResult(
+        'unknown',
+        f'{ocr_detail}；未达到“启动/更新”阈值 {LAUNCH_BUTTON_LABEL_SCORE:.0f}'
+        f'（最接近“{best_keyword}” score={best_score:.1f}）；{region_detail}',
+        region, center, label, best_score)
 
 
 def check_topnav_teqinchu(gray=None):
